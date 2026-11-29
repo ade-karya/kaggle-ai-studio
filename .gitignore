@@ -1,0 +1,9 @@
+data/
+__pycache__/
+*.py[cod]
+*.task.json
+*.run.json
+server.log
+server.pid
+.env
+.DS_Store
