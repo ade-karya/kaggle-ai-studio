@@ -11,6 +11,7 @@
     chat: "Chat",
     benchmarks: "Benchmark",
     models: "Models",
+    provider: "Provider API",
     about: "Tentang",
   };
 
@@ -63,6 +64,16 @@
       current: null,
       detail: null,
       summary: null,
+    },
+    provider: {
+      info: null,
+      keys: [],
+      loading: false,
+      loaded: false,
+      error: null,
+      keysError: null,
+      adminToken: localStorage.getItem("kas.provider.admin") || "",
+      newKey: null,
     },
   };
 
@@ -240,20 +251,33 @@
   // API / SSE
   // ---------------------------------------------------------------------
 
+  function adminHeaders() {
+    const token = (state.provider.adminToken || "").trim();
+    return token ? { "X-Admin-Token": token } : {};
+  }
+
   async function api(path, options = {}) {
+    const { headers, ...rest } = options;
     const response = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
+      ...rest,
+      headers: {
+        "Content-Type": "application/json",
+        ...adminHeaders(),
+        ...(headers || {}),
+      },
     });
     if (!response.ok) {
       let detail = `${response.status} ${response.statusText}`;
       try {
         const data = await response.json();
         if (data.detail) detail = data.detail;
+        else if (data.error?.message) detail = data.error.message;
       } catch {
         /* ignore */
       }
-      throw new Error(detail);
+      const error = new Error(detail);
+      error.status = response.status;
+      throw error;
     }
     return response.json();
   }
@@ -261,7 +285,7 @@
   async function streamSSE(path, body, onEvent, signal) {
     const response = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...adminHeaders() },
       body: JSON.stringify(body),
       signal,
     });
@@ -435,6 +459,7 @@
   function navigate(name, updateHash = true) {
     if (!TITLES[name]) name = "dashboard";
     state.view = name;
+    if (name === "provider") state.provider.loaded = false;
     if (updateHash && location.hash !== `#${name}`) {
       history.replaceState(null, "", `#${name}`);
     }
@@ -458,6 +483,9 @@
         break;
       case "models":
         renderModels();
+        break;
+      case "provider":
+        renderProvider();
         break;
       case "about":
         renderAbout();
@@ -1619,6 +1647,411 @@
         <span class="mono">${model.slug.split("/")[0]}</span>
       </div>
     </article>`;
+  }
+
+  // ---------------------------------------------------------------------
+  // Provider API
+  // ---------------------------------------------------------------------
+
+  function providerCodeBlock(label, code) {
+    return `<div class="code-block">
+      <div class="code-head">
+        <span>${escapeHtml(label)}</span>
+        <button class="copy-btn" data-code="${encodeURIComponent(code)}">Copy</button>
+      </div>
+      <code>${escapeHtml(code)}</code>
+    </div>`;
+  }
+
+  function providerKeyRow(key) {
+    const status = key.revoked_at ? "Dicabut" : key.expired ? "Expired" : "Aktif";
+    const cls = key.active ? "ok" : "muted";
+    const actions = key.active
+      ? `<button class="btn btn-sm btn-ghost" data-rotate-key="${key.id}">Rotate</button>
+         <button class="btn btn-sm btn-danger" data-revoke-key="${key.id}">Cabut</button>`
+      : "—";
+    return `<tr>
+      <td>
+        <strong>${escapeHtml(key.name)}</strong>
+        <span class="mono">${escapeHtml(key.prefix)}</span>
+      </td>
+      <td><span class="badge ${cls}">${status}</span></td>
+      <td>${fmtInt(key.request_count)}</td>
+      <td>${fmtInt(key.tokens)}</td>
+      <td>${fmtUSD(key.cost_usd, { digits: 4 })}</td>
+      <td>${key.last_used_at ? timeAgo(key.last_used_at) : "—"}</td>
+      <td class="key-actions">${actions}</td>
+    </tr>`;
+  }
+
+  async function adminApi(path, options = {}) {
+    return api(path, {
+      ...options,
+      headers: { ...adminHeaders(), ...(options.headers || {}) },
+    });
+  }
+
+  async function loadProvider() {
+    const p = state.provider;
+    if (p.loading) return;
+    p.loading = true;
+    p.error = null;
+    p.keysError = null;
+    if (state.view === "provider") renderProvider();
+    try {
+      const [infoRes, keysRes] = await Promise.allSettled([
+        api("/api/provider/info"),
+        adminApi("/api/provider/keys"),
+      ]);
+      if (infoRes.status === "fulfilled") {
+        p.info = infoRes.value;
+      } else {
+        p.error = infoRes.reason?.message || "Gagal memuat info provider.";
+      }
+      if (keysRes.status === "fulfilled") {
+        p.keys = keysRes.value.keys || [];
+      } else {
+        p.keysError = keysRes.reason?.message || "Kunci admin diperlukan.";
+      }
+    } finally {
+      p.loading = false;
+      p.loaded = true;
+      if (state.view === "provider") renderProvider();
+    }
+  }
+
+  function renderProvider() {
+    const p = state.provider;
+    if (!p.loaded && !p.loading) loadProvider();
+    const info = p.info || {};
+    const base = info.base_url || "https://llm.riau.ai";
+    const modelCount = info.model_count || state.models.length || 0;
+    const active = (p.keys || []).filter((key) => key.active).length;
+    const example = info.example_model || state.models[0]?.slug || "google/gemini-3.5-flash-lite";
+    const claudeModel =
+      state.models.find((model) => model.slug.startsWith("anthropic/"))?.slug ||
+      "anthropic/claude-sonnet-5@default";
+    const geminiModel =
+      state.models.find((model) => model.slug.startsWith("google/"))?.slug ||
+      "google/gemini-3.8-flash";
+    const token = p.newKey?.key || "sk-rio-...";
+    const fallback = info.remote_fallback
+      ? `<span class="badge ok">Kaggle fallback aktif</span>`
+      : `<span class="badge warn">Fallback nonaktif</span>`;
+
+    const openaiCode = `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${base}/v1",
+    api_key="${token}",
+)
+
+response = client.chat.completions.create(
+    model="${example}",
+    messages=[{"role": "user", "content": "Halo!"}],
+)
+
+print(response.choices[0].message.content)`;
+
+    const claudeCode = `from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="${base}",
+    api_key="${token}",
+)
+
+message = client.messages.create(
+    model="${claudeModel}",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Halo!"}],
+)
+
+print(message.content[0].text)`;
+
+    const geminiCode = `from google import genai
+
+client = genai.Client(
+    api_key="${token}",
+    http_options={"base_url": "${base}"},
+)
+
+response = client.models.generate_content(
+    model="${geminiModel}",
+    contents="Halo!",
+)
+
+print(response.text)`;
+
+    $("#view").innerHTML = `
+      <div class="page-head">
+        <div>
+          <h2>Provider API</h2>
+          <p>Satu gateway untuk protokol OpenAI, Claude, dan Gemini — semua model katalog Kaggle.</p>
+        </div>
+        <div class="toolbar">
+          ${fallback}
+          <button id="provider-refresh" class="btn btn-ghost">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v6h-6"/></svg>
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <section class="provider-hero">
+        <div class="provider-hero-main">
+          <p class="eyebrow">Base URL</p>
+          <div class="provider-base">
+            <code>${escapeHtml(base)}</code>
+            <button class="copy-btn" data-code="${encodeURIComponent(base)}">Copy</button>
+          </div>
+          <p class="lede">
+            Ganti <code>base_url</code> SDK Anda ke alamat ini. Autentikasi memakai token
+            <code>${escapeHtml(info.key_prefix || "sk-rio-")}…</code> yang dibuat di bawah.
+            Model yang tidak tersedia lewat token Model Proxy lokal otomatis dijalankan
+            di infrastruktur Kaggle.
+          </p>
+        </div>
+        <div class="provider-metrics">
+          <div><span>Model</span><strong>${fmtInt(modelCount)}</strong></div>
+          <div><span>Token aktif</span><strong>${fmtInt(active)}</strong></div>
+          <div><span>Max output</span><strong>${fmtInt(info.max_tokens || 16384)}</strong></div>
+        </div>
+      </section>
+
+      ${p.error ? `<div class="notice error"><strong>Info provider gagal dimuat</strong><span>${escapeHtml(p.error)}</span></div>` : ""}
+      ${
+        p.keysError
+          ? `<div class="notice">
+              <strong>Akses admin terkunci</strong>
+              <span>${escapeHtml(p.keysError)}</span>
+            </div>`
+          : ""
+      }
+
+      <section class="grid two-col">
+        <article class="card card-pad">
+          <div class="card-head">
+            <div>
+              <h3>Generate token</h3>
+              <p>Token hanya ditampilkan sekali. Simpan di tempat aman.</p>
+            </div>
+            <span class="badge info">${escapeHtml(info.key_prefix || "sk-rio-")}…</span>
+          </div>
+          <form id="provider-key-form" class="provider-form">
+            <div class="field">
+              <label for="provider-key-name">Nama token</label>
+              <input id="provider-key-name" class="input" maxlength="80" placeholder="Laptop, Claude Code, server…" />
+            </div>
+            <div class="field">
+              <label for="provider-key-days">Masa berlaku</label>
+              <select id="provider-key-days" class="select">
+                <option value="0">Selamanya</option>
+                <option value="7">7 hari</option>
+                <option value="30">30 hari</option>
+                <option value="90">90 hari</option>
+                <option value="365">1 tahun</option>
+              </select>
+            </div>
+            <button class="btn btn-primary" type="submit">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              Generate token
+            </button>
+          </form>
+          ${
+            p.newKey
+              ? `<div class="secret-box">
+                  <div class="secret-head">
+                    <div><strong>Token baru — salin sekarang</strong><span>${escapeHtml(p.newKey.item?.name || "API key")}</span></div>
+                    <button class="copy-btn" data-code="${encodeURIComponent(p.newKey.key)}">Copy token</button>
+                  </div>
+                  <code class="secret-value">${escapeHtml(p.newKey.key)}</code>
+                  <button id="provider-dismiss-key" class="secret-dismiss">Sembunyikan dari layar</button>
+                </div>`
+              : ""
+          }
+        </article>
+
+        <article class="card card-pad">
+          <div class="card-head">
+            <div>
+              <h3>Kunci admin</h3>
+              <p>Untuk mengelola token serta membuka Chat/Benchmark dari domain publik.</p>
+            </div>
+            <span class="badge ${info.admin?.configured ? "ok" : "warn"}">${info.admin?.configured ? "ADMIN_TOKEN" : "mode lokal"}</span>
+          </div>
+          <form id="provider-admin-form" class="provider-inline">
+            <input id="provider-admin-token" class="input" type="password" autocomplete="off"
+              placeholder="ADMIN_TOKEN" value="${escapeHtml(p.adminToken)}" />
+            <button class="btn btn-ghost" type="submit">Simpan</button>
+          </form>
+          <p class="tiny">
+            ${
+              info.admin?.configured
+                ? "Server memakai ADMIN_TOKEN. Masukkan nilainya untuk mengelola token dari browser."
+                : "ADMIN_TOKEN belum diset. Admin hanya terbuka dari localhost; dari domain publik gunakan CLI di bawah."
+            }
+          </p>
+          ${providerCodeBlock("CLI", `python3 manage.py create-key "laptop" --days 30\npython3 manage.py list-keys\npython3 manage.py revoke-key 1`)}
+        </article>
+      </section>
+
+      <section class="card card-pad provider-tokens">
+        <div class="card-head">
+          <div>
+            <h3>Token API</h3>
+            <p>${fmtInt(active)} aktif · setiap request tercatat per token.</p>
+          </div>
+        </div>
+        ${
+          p.loading
+            ? `<div class="empty-state"><strong>Memuat token…</strong><span>Mengambil daftar dari server.</span></div>`
+            : (p.keys || []).length
+              ? `<div class="table-wrap">
+                  <table class="key-table">
+                    <thead>
+                      <tr><th>Token</th><th>Status</th><th>Request</th><th>Token</th><th>Biaya</th><th>Terakhir</th><th>Aksi</th></tr>
+                    </thead>
+                    <tbody>${p.keys.map(providerKeyRow).join("")}</tbody>
+                  </table>
+                </div>`
+              : `<div class="empty-state">
+                  <strong>Belum ada token</strong>
+                  <span>Buat token di atas, atau jalankan <code>python3 manage.py create-key "laptop"</code> di server.</span>
+                </div>`
+        }
+      </section>
+
+      <section class="protocol-grid">
+        <article class="card card-pad protocol-card">
+          <div class="protocol-head">
+            <span class="protocol-icon">O</span>
+            <div><h3>OpenAI</h3><p>Chat Completions + Models</p></div>
+          </div>
+          <div class="endpoint"><span class="badge ok">POST</span><code>/v1/chat/completions</code></div>
+          <div class="endpoint"><span class="badge muted">GET</span><code>/v1/models</code></div>
+          ${providerCodeBlock("Python · openai", openaiCode)}
+        </article>
+
+        <article class="card card-pad protocol-card">
+          <div class="protocol-head">
+            <span class="protocol-icon claude">C</span>
+            <div><h3>Claude</h3><p>Anthropic Messages API</p></div>
+          </div>
+          <div class="endpoint"><span class="badge ok">POST</span><code>/v1/messages</code></div>
+          <div class="endpoint"><span class="badge muted">POST</span><code>/v1/messages/count_tokens</code></div>
+          ${providerCodeBlock("Python · anthropic", claudeCode)}
+        </article>
+
+        <article class="card card-pad protocol-card">
+          <div class="protocol-head">
+            <span class="protocol-icon gemini">G</span>
+            <div><h3>Gemini</h3><p>generateContent + streaming</p></div>
+          </div>
+          <div class="endpoint"><span class="badge ok">POST</span><code>/v1beta/models/{model}:generateContent</code></div>
+          <div class="endpoint"><span class="badge muted">GET</span><code>/v1beta/models</code></div>
+          ${providerCodeBlock("Python · google-genai", geminiCode)}
+        </article>
+      </section>
+    `;
+
+    const refresh = $("#provider-refresh");
+    if (refresh) {
+      refresh.addEventListener("click", () => {
+        state.provider.loaded = false;
+        loadProvider();
+      });
+    }
+
+    const adminForm = $("#provider-admin-form");
+    if (adminForm) {
+      adminForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const value = $("#provider-admin-token").value.trim();
+        state.provider.adminToken = value;
+        if (value) localStorage.setItem("kas.provider.admin", value);
+        else localStorage.removeItem("kas.provider.admin");
+        state.provider.loaded = false;
+        loadProvider();
+      });
+    }
+
+    const form = $("#provider-key-form");
+    if (form) {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const name = $("#provider-key-name").value.trim() || "API key";
+        const days = Number($("#provider-key-days").value || 0);
+        const button = form.querySelector('button[type="submit"]');
+        if (button) button.disabled = true;
+        try {
+          const data = await adminApi("/api/provider/keys", {
+            method: "POST",
+            body: JSON.stringify({ name, expires_in_days: days }),
+          });
+          state.provider.newKey = data;
+          state.provider.keys.unshift(data.item);
+          toast("Token API dibuat. Salin sekarang.", "ok");
+          if (state.view === "provider") renderProvider();
+        } catch (error) {
+          toast(error.message || "Gagal membuat token.", "bad");
+          if (button) button.disabled = false;
+        }
+      });
+    }
+
+    const dismiss = $("#provider-dismiss-key");
+    if (dismiss) {
+      dismiss.addEventListener("click", () => {
+        state.provider.newKey = null;
+        renderProvider();
+      });
+    }
+
+    $$("[data-revoke-key]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const id = Number(button.dataset.revokeKey);
+        if (!window.confirm(`Cabut token #${id}? Semua klien yang memakainya akan ditolak.`)) return;
+        button.disabled = true;
+        try {
+          await adminApi(`/api/provider/keys/${id}`, { method: "DELETE" });
+          const key = state.provider.keys.find((item) => item.id === id);
+          if (key) {
+            key.active = false;
+            key.revoked_at = new Date().toISOString();
+          }
+          toast(`Token #${id} dicabut.`, "ok");
+          if (state.view === "provider") renderProvider();
+        } catch (error) {
+          toast(error.message || "Gagal mencabut token.", "bad");
+          button.disabled = false;
+        }
+      });
+    });
+
+    $$("[data-rotate-key]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const id = Number(button.dataset.rotateKey);
+        if (!window.confirm(`Rotate token #${id}? Token lama langsung dicabut.`)) return;
+        button.disabled = true;
+        try {
+          const data = await adminApi(`/api/provider/keys/${id}/rotate`, {
+            method: "POST",
+          });
+          state.provider.newKey = data;
+          const old = state.provider.keys.find((item) => item.id === id);
+          if (old) {
+            old.active = false;
+            old.revoked_at = new Date().toISOString();
+          }
+          state.provider.keys.unshift(data.item);
+          toast("Token baru dibuat; token lama dicabut.", "ok");
+          if (state.view === "provider") renderProvider();
+        } catch (error) {
+          toast(error.message || "Gagal rotate token.", "bad");
+          button.disabled = false;
+        }
+      });
+    });
   }
 
   // ---------------------------------------------------------------------

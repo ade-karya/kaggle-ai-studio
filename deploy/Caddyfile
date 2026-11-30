@@ -1,0 +1,26 @@
+# Contoh reverse proxy Caddy untuk gateway Kaggle AI Studio.
+#
+# 1. Arahkan DNS llm.riau.ai ke server ini.
+# 2. Jalankan aplikasi di 127.0.0.1:8000 dengan ADMIN_TOKEN diset.
+# 3. Jalankan: caddy run --config deploy/Caddyfile
+#
+# Caddy akan mengurus sertifikat TLS otomatis.
+
+llm.riau.ai {
+    encode zstd gzip
+
+    reverse_proxy 127.0.0.1:8000 {
+        # Jangan buffer SSE: chat dan streamGenerateContent harus langsung
+        # diteruskan ke klien.
+        flush_interval -1
+        transport http {
+            read_timeout 20m
+            write_timeout 20m
+        }
+    }
+
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+    }
+}

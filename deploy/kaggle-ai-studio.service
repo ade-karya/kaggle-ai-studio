@@ -1,0 +1,18 @@
+[Unit]
+Description=Kaggle AI Studio + LLM Provider Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/kaggle/working/kaggle-ai-studio
+EnvironmentFile=-/kaggle/working/kaggle-ai-studio/.env
+ExecStart=/usr/bin/env python3 /kaggle/working/kaggle-ai-studio/app.py
+Restart=on-failure
+RestartSec=5
+# Token API dan kredensial Kaggle disimpan di data/.
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+# Contoh konfigurasi Cloudflare Tunnel untuk llm.riau.ai.
+# Tunnel yang sudah ada bisa memakai config dari dashboard; file ini hanya
+# contoh bila ingin mengelola tunnel dari server.
+#
+#   cloudflared tunnel run <nama-tunnel> --config deploy/cloudflared.yml
+#
+# Arahkan DNS hostname ke tunnel, lalu jalankan aplikasi di 127.0.0.1:8000
+# dengan ADMIN_TOKEN diset (lihat .env.example).
+
+tunnel: REPLACE_WITH_TUNNEL_UUID
+credentials-file: /root/.cloudflared/REPLACE_WITH_TUNNEL_UUID.json
+
+ingress:
+  - hostname: llm.riau.ai
+    service: http://127.0.0.1:8000
+  - service: http_status:404

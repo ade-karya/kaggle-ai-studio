@@ -1,10 +1,13 @@
-"""Kaggle AI Studio — a local web app for Kaggle's $100/month AI quota.
+"""Kaggle AI Studio — dashboard and LLM provider gateway.
 
 The app talks to the same Kaggle Model Proxy used by the official
-`kaggle-benchmarks` library.  It provides:
+`kaggle-benchmarks` library and exposes the full model catalog through
+OpenAI, Anthropic and Gemini compatible endpoints (see ``provider.py``).
 
-* a streaming multi-model chat UI,
-* benchmark tasks executed with the real `kaggle-benchmarks` task runner,
+It provides:
+
+* a token-authenticated LLM gateway at ``/v1/...`` and ``/v1beta/...``,
+* a streaming multi-model chat UI and benchmark runner,
 * live quota tracking (daily $10 / monthly $100 by default),
 * automatic refresh of the short-lived Model Proxy token.
 
@@ -14,7 +17,10 @@ Run with:  python app.py   (listens on 0.0.0.0:8000)
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
 import io
+from collections import deque
 import json
 import logging
 import os
@@ -24,6 +30,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,11 +38,16 @@ from typing import Any, Iterable
 
 import openai
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+try:  # optional dependency, listed in requirements.txt
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - .env support is optional
+    load_dotenv = None  # type: ignore[assignment]
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
@@ -46,6 +58,17 @@ CREDENTIALS_PATH = DATA_DIR / "credentials.json"
 KAGGLE_TOKEN_PATH = DATA_DIR / "kaggle_access_token"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+# Load data/.env or the project .env before the provider reads its settings.
+if load_dotenv is not None:
+    load_dotenv(APP_DIR / ".env")
+    load_dotenv(DATA_DIR / ".env")
+
+import provider as provider_gateway  # noqa: E402  (needs .env loaded first)
+
+PUBLIC_BASE_URL = (
+    os.getenv("PUBLIC_BASE_URL") or os.getenv("PROVIDER_BASE_URL") or "https://llm.riau.ai"
+).rstrip("/")
 
 # An optional Kaggle API access token (KGAT_...) can be supplied by placing it
 # in data/kaggle_access_token.  Both SDK lookup paths are pointed at that file
@@ -78,7 +101,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("kaggle-ai-studio")
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 DEFAULT_MONTHLY_BUDGET = 100.0
 DEFAULT_DAILY_BUDGET = 10.0
 MAX_CHAT_TOKENS = 8192
@@ -198,7 +221,8 @@ def init_db() -> None:
                 cost_usd REAL NOT NULL DEFAULT 0,
                 latency_ms INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'ok',
-                detail TEXT
+                detail TEXT,
+                api_key_id INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
 
@@ -227,8 +251,22 @@ def init_db() -> None:
                 input_tokens INTEGER,
                 output_tokens INTEGER
             );
+
+            CREATE TABLE IF NOT EXISTS kaggle_workers (
+                model_slug TEXT PRIMARY KEY,
+                worker_id TEXT NOT NULL,
+                ready INTEGER NOT NULL DEFAULT 0,
+                last_seen REAL NOT NULL,
+                started_at REAL NOT NULL
+            );
             """
         )
+        # Migration for databases created before the provider gateway existed.
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(requests)")
+        }
+        if "api_key_id" not in columns:
+            conn.execute("ALTER TABLE requests ADD COLUMN api_key_id INTEGER")
 
 
 _db_lock = threading.Lock()
@@ -243,27 +281,34 @@ def record_request(
     latency_ms: int,
     status: str = "ok",
     detail: str | None = None,
+    api_key_id: int | None = None,
 ) -> None:
-    with _db_lock, db_connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO requests
-              (ts, kind, model, prompt_tokens, completion_tokens, cost_usd,
-               latency_ms, status, detail)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                iso(utcnow()),
-                kind,
-                model,
-                int(prompt_tokens or 0),
-                int(completion_tokens or 0),
-                float(cost_usd or 0),
-                int(latency_ms or 0),
-                status,
-                (detail or "")[:1200],
-            ),
-        )
+    with _db_lock:
+        conn = db_connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO requests
+                  (ts, kind, model, prompt_tokens, completion_tokens, cost_usd,
+                   latency_ms, status, detail, api_key_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    iso(utcnow()),
+                    kind,
+                    model,
+                    int(prompt_tokens or 0),
+                    int(completion_tokens or 0),
+                    float(cost_usd or 0),
+                    int(latency_ms or 0),
+                    status,
+                    (detail or "")[:1200],
+                    api_key_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def record_benchmark(
@@ -1035,6 +1080,10 @@ class ChatRequest(BaseModel):
     reasoning_effort: str | None = Field(
         default=None, pattern="^(none|low|medium|high)$"
     )
+    # OpenAI-style tool definitions, used by the provider gateway when a model
+    # has to be executed through a Kaggle task run.
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: Any = None
 
 
 class BenchmarkRequest(BaseModel):
@@ -1584,14 +1633,138 @@ def _parse_run_log(log: str, state_name: str) -> dict[str, Any]:
     }
 
 
-def _kaggle_chat_source(payload: "ChatRequest") -> str:
-    """Notebook source that answers one chat turn on Kaggle infrastructure."""
+def _kaggle_tool_source(tools: list[dict[str, Any]] | None) -> str:
+    """Build notebook code that turns OpenAI tools into kbench callables."""
+    definitions: list[dict[str, Any]] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function") or {}
+        if not isinstance(function, dict) or not function.get("name"):
+            continue
+        definitions.append(
+            {
+                "name": str(function["name"]),
+                "description": str(function.get("description") or ""),
+                "parameters": function.get("parameters") or {},
+            }
+        )
+    return (
+        "TOOL_DEFS = "
+        + json.dumps(definitions, ensure_ascii=False)
+        + "\n\n"
+        + _kaggle_tool_code()
+    )
+
+
+def _kaggle_tool_code() -> str:
+    """Notebook helper that converts OpenAI tools into kbench callables."""
+    return '''import inspect
+from typing import Any
+
+_TYPE_MAP = {
+    "string": str, "integer": int, "number": float,
+    "boolean": bool, "array": list, "object": dict,
+}
+
+
+def _build_tools(definitions):
+    tools = []
+    for definition in definitions or []:
+        try:
+            parameters = definition.get("parameters") or {}
+            props = parameters.get("properties") or {}
+            required = set(parameters.get("required") or [])
+            params = []
+            for name, spec in props.items():
+                annotation = _TYPE_MAP.get(spec.get("type"), Any)
+                if name in required:
+                    params.append(inspect.Parameter(
+                        name, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        annotation=annotation
+                    ))
+                else:
+                    params.append(inspect.Parameter(
+                        name, inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        default=None, annotation=annotation,
+                    ))
+
+            def stub(**kwargs):
+                return kwargs
+
+            stub.__name__ = definition["name"]
+            stub.__doc__ = definition.get("description") or ""
+            stub.__signature__ = inspect.Signature(params)
+            tools.append(stub)
+        except Exception:
+            pass
+    return tools
+
+
+TOOLS = _build_tools(TOOL_DEFS)
+'''
+
+
+def _kaggle_chat_system(payload: "ChatRequest") -> str:
+    """System prompt sent to the Kaggle-hosted chat task."""
     history = "\n".join(
         f"{item.role.upper()}: {item.content}" for item in payload.messages[:-1]
     )
     system = (payload.system or "") + (
         f"\n\nRiwayat percakapan sebelumnya:\n{history}" if history else ""
     )
+    if payload.tools:
+        names = [
+            str(tool.get("function", {}).get("name") or "")
+            for tool in payload.tools
+            if isinstance(tool, dict)
+        ]
+        example = json.dumps(
+            {
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "name": names[0] if names else "nama_tool",
+                        "arguments": {},
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+        system += (
+            "\n\nFUNCTION CALLING MODE\n"
+            "Anda memiliki tool/function berikut dalam format OpenAI (JSON):\n"
+            + json.dumps(payload.tools, ensure_ascii=False, indent=2)
+            + "\n\nBila anda perlu memanggil tool, balas HANYA dengan objek JSON "
+            "valid seperti ini: "
+            + example
+            + "\nSertakan semua panggilan di dalam array \"tool_calls\". Isi "
+            "\"arguments\" dengan object JSON sesuai skema tool. Jangan tulis "
+            "penjelasan, markdown, atau code fence. Bila tidak ada tool yang "
+            "perlu dipanggil, jawab seperti biasa dengan teks.\n"
+            "Nama tool yang diizinkan: "
+            + ", ".join(name for name in names if name)
+        )
+        choice = payload.tool_choice
+        if isinstance(choice, dict):
+            function = choice.get("function")
+            required_name = (
+                function.get("name") if isinstance(function, dict) else None
+            )
+            if required_name:
+                system += f"\nWAJIB memanggil tool: {required_name}."
+        elif isinstance(choice, str):
+            if choice.strip().lower() == "required":
+                system += "\nWAJIB memanggil minimal satu tool."
+            elif choice.strip().lower() == "none":
+                system += "\nJangan panggil tool apa pun; jawab dengan teks biasa."
+    return system
+
+
+def _kaggle_chat_source(payload: "ChatRequest") -> str:
+    """Notebook source that answers one chat turn on Kaggle infrastructure."""
+    system = _kaggle_chat_system(payload)
+    tool_source = _kaggle_tool_source(payload.tools)
     return f'''import json
 
 import kaggle_benchmarks as kbench
@@ -1602,16 +1775,32 @@ MESSAGES = {[{"role": m.role, "content": m.content} for m in payload.messages]!r
 MAX_TOKENS = {payload.max_tokens!r}
 REASONING = {payload.reasoning_effort!r}
 
+{tool_source}
 
 @kbench.task(name="kas-chat", description="One chat turn executed on Kaggle.")
 def kas_chat(llm):
     with kbench.chats.new("kas-chat"):
         actors.user.send(MESSAGES[-1]["content"])
-        response = llm.respond(system=SYSTEM or None)
+        call_kwargs = {{"tools": TOOLS}} if TOOLS else {{}}
+        try:
+            response = llm.respond(system=SYSTEM or None, **call_kwargs)
+        except Exception:
+            # Some models/backends reject function calling.  The JSON-only
+            # instruction in SYSTEM still lets us recover tool calls.
+            response = llm.respond(system=SYSTEM or None)
 
+    calls = []
+    for tc in (getattr(response, "tool_calls", None) or []):
+        calls.append({{
+            "id": getattr(tc, "call_id", None),
+            "name": getattr(tc, "name", None),
+            "arguments": getattr(tc, "arguments", {{}}),
+        }})
     usage = getattr(response, "usage", None)
     result = {{
         "content": response.content,
+        "tool_calls": calls,
+        "finish_reason": "tool_calls" if calls else "stop",
         "input_tokens": getattr(usage, "input_tokens", None),
         "output_tokens": getattr(usage, "output_tokens", None),
         "cost_usd": (
@@ -1627,14 +1816,93 @@ kas_chat.run(kbench.llm)
 '''
 
 
-def _push_kaggle_task_source(api, task_id: str, source: str) -> str:
-    """Push an explicit notebook source (always creates a new version)."""
+def _wait_for_task_creation(api, kaggle, task_id: str, timeout: int = 900) -> None:
+    """Wait until Kaggle finishes validating a newly pushed task version."""
+    from kagglesdk.benchmarks.types.benchmark_tasks_api_service import (
+        BenchmarkTaskVersionCreationState as State,
+    )
+
+    pending = {
+        State.BENCHMARK_TASK_VERSION_CREATION_STATE_QUEUED,
+        State.BENCHMARK_TASK_VERSION_CREATION_STATE_RUNNING,
+        State.BENCHMARK_TASK_VERSION_CREATION_STATE_VALIDATING,
+    }
+    deadline = time.monotonic() + timeout
+    while True:
+        info = api._get_benchmark_task(task_id, kaggle, allow_not_found=True)
+        state = getattr(info, "creation_state", None) if info else None
+        if state == State.BENCHMARK_TASK_VERSION_CREATION_STATE_COMPLETED:
+            return
+        if state not in pending:
+            error = getattr(info, "creation_error_message", None) or getattr(
+                info, "error", None
+            )
+            detail = f" ({error})" if error else ""
+            raise RuntimeError(f"Pembuatan task Kaggle gagal: {state}{detail}")
+        if time.monotonic() > deadline:
+            raise TimeoutError("Validasi task Kaggle melewati batas waktu 15 menit.")
+        time.sleep(5)
+
+
+def _push_kaggle_task_source(
+    api,
+    task_id: str,
+    source: str,
+    validation_model_slug: str | None = None,
+) -> str:
+    """Push an explicit notebook source (always creates a new version).
+
+    Kaggle validates every new task version by running it with the account's
+    default model.  When ``validation_model_slug`` is given, the validation
+    stage is pointed at the model the user actually selected.  That validation
+    run already produces the chat artifact, so callers can reuse it instead of
+    scheduling a second run (and avoid the extra default-model run).
+    """
     KAGGLE_TASK_DIR.mkdir(parents=True, exist_ok=True)
     path = KAGGLE_TASK_DIR / f"{task_id}.py"
     path.write_text(source, encoding="utf-8")
+
+    if validation_model_slug:
+        try:
+            from kagglesdk.benchmarks.types.benchmark_tasks_api_service import (
+                ApiCreateBenchmarkTaskRequest,
+                ApiTaskCreationValidationConfig,
+                ApiValidationStage,
+                BenchmarkTaskValidationStage,
+            )
+        except ImportError:  # older kagglesdk: fall back to the CLI flow
+            validation_model_slug = None
+
+    if validation_model_slug:
+        api._validate_task_in_file(task_id, str(path), source)
+        notebook = api._convert_py_to_notebook(source)
+        with api.build_kaggle_client() as kaggle:
+            request = ApiCreateBenchmarkTaskRequest()
+            request.slug = task_id
+            request.text = notebook
+            config = ApiTaskCreationValidationConfig()
+            stage = ApiValidationStage()
+            stage.type = (
+                BenchmarkTaskValidationStage
+                .BENCHMARK_TASK_VALIDATION_STAGE_DEFAULT_CANDIDATE
+            )
+            stage.default_model_version_slug = validation_model_slug
+            config.validation_stages = [stage]
+            request.validation_config = config
+            with contextlib.redirect_stdout(io.StringIO()):
+                response = api.with_retry(
+                    kaggle.benchmarks.benchmark_tasks_api_client
+                    .create_benchmark_task
+                )(request)
+                error = getattr(response, "error", None)
+                if error:
+                    raise ValueError(f"Failed to push task: {error}")
+                _wait_for_task_creation(api, kaggle, task_id)
+        return "validated"
+
     with contextlib.redirect_stdout(io.StringIO()):
         api.benchmarks_tasks_push_cli(task_id, str(path), wait=900, poll_interval=10)
-    return "task dikirim ke Kaggle"
+    return "pushed"
 
 
 def _download_kaggle_file(api, task_id: str, version_slug: str, run_id: int, name: str) -> dict[str, Any] | None:
@@ -1660,6 +1928,893 @@ def _download_kaggle_file(api, task_id: str, version_slug: str, run_id: int, nam
         return None
 
 
+KAGGLE_RELAY_TASK_ID = "kas-chat-relay"
+_kaggle_relay_lock = threading.Lock()
+_kaggle_relay_pending: dict[str, Any] | None = None
+
+_kaggle_chat_lock = threading.Lock()
+
+
+def _kaggle_relay_token() -> str:
+    """Stable token embedded in the Kaggle task and checked by our endpoint."""
+    secret = (os.getenv("ADMIN_TOKEN") or "kaggle-ai-studio").encode("utf-8")
+    return hmac.new(secret, b"kaggle-chat-relay-v1", hashlib.sha256).hexdigest()
+
+
+def _kaggle_relay_available() -> bool:
+    """Relay needs a public HTTPS URL that Kaggle notebooks can reach."""
+    if os.getenv("KAGGLE_CHAT_RELAY", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return False
+    base = PUBLIC_BASE_URL.lower()
+    return (
+        base.startswith("https://")
+        and "localhost" not in base
+        and "127.0.0.1" not in base
+        and "0.0.0.0" not in base
+    )
+
+
+def _set_kaggle_relay_pending(payload: dict[str, Any]) -> None:
+    global _kaggle_relay_pending
+    with _kaggle_relay_lock:
+        _kaggle_relay_pending = payload
+
+
+def _clear_kaggle_relay_pending() -> None:
+    global _kaggle_relay_pending
+    with _kaggle_relay_lock:
+        _kaggle_relay_pending = None
+
+
+def _kaggle_relay_payload(payload: "ChatRequest") -> dict[str, Any]:
+    return {
+        "messages": [
+            {"role": message.role, "content": message.content}
+            for message in payload.messages
+        ],
+        "system": _kaggle_chat_system(payload),
+        "max_tokens": payload.max_tokens,
+        "reasoning_effort": payload.reasoning_effort,
+        "tools": payload.tools,
+        "tool_choice": payload.tool_choice,
+    }
+
+
+def _kaggle_relay_source() -> str:
+    """Static notebook source reused for every chat run.
+
+    The source contains no conversation data.  It fetches the pending turn
+    from our relay endpoint, so the same Kaggle task version can be scheduled
+    again and again without pushing a new version.
+    """
+    relay_url = (
+        f"{PUBLIC_BASE_URL}/api/kaggle-chat/next?token={_kaggle_relay_token()}"
+    )
+    return f'''import json
+import urllib.request
+
+import kaggle_benchmarks as kbench
+from kaggle_benchmarks import actors
+
+RELAY_URL = {relay_url!r}
+_HEADERS = {{
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept": "application/json",
+}}
+with urllib.request.urlopen(
+    urllib.request.Request(RELAY_URL, headers=_HEADERS), timeout=60
+) as _response:
+    PAYLOAD = json.loads(_response.read().decode("utf-8"))
+
+SYSTEM = str(PAYLOAD.get("system") or "")
+MESSAGES = PAYLOAD.get("messages") or []
+MAX_TOKENS = int(PAYLOAD.get("max_tokens") or 2048)
+REASONING = PAYLOAD.get("reasoning_effort")
+TOOL_DEFS = PAYLOAD.get("tools") or []
+
+{_kaggle_tool_code()}
+
+@kbench.task(
+    name={KAGGLE_RELAY_TASK_ID!r},
+    description="One chat turn executed on Kaggle (reused relay session).",
+)
+def kas_chat(llm):
+    with kbench.chats.new({KAGGLE_RELAY_TASK_ID!r}):
+        actors.user.send(MESSAGES[-1]["content"])
+        call_kwargs = {{"tools": TOOLS}} if TOOLS else {{}}
+        try:
+            response = llm.respond(system=SYSTEM or None, **call_kwargs)
+        except Exception:
+            # Some models/backends reject function calling.  The JSON-only
+            # instruction in SYSTEM still lets us recover tool calls.
+            response = llm.respond(system=SYSTEM or None)
+
+    calls = []
+    for tc in (getattr(response, "tool_calls", None) or []):
+        calls.append({{
+            "id": getattr(tc, "call_id", None),
+            "name": getattr(tc, "name", None),
+            "arguments": getattr(tc, "arguments", {{}}),
+        }})
+    usage = getattr(response, "usage", None)
+    result = {{
+        "content": response.content,
+        "tool_calls": calls,
+        "finish_reason": "tool_calls" if calls else "stop",
+        "input_tokens": getattr(usage, "input_tokens", None),
+        "output_tokens": getattr(usage, "output_tokens", None),
+        "cost_usd": (
+            getattr(usage, "total_cost_nanodollars", None) or 0
+        ) / 1_000_000_000,
+        "latency_ms": getattr(usage, "total_backend_latency_ms", None) or 0,
+    }}
+    with open("chat_result.json", "w") as handle:
+        json.dump(result, handle)
+
+
+kas_chat.run(kbench.llm)
+'''
+
+
+def _kaggle_run_ids(api, task_id: str, version_slug: str) -> set[int]:
+    with api.build_kaggle_client() as kaggle:
+        runs = api._fetch_task_runs(kaggle, task_id, models=[version_slug])
+    return {int(run.id) for run in runs}
+
+
+def _schedule_kaggle_run(api, task_id: str, version_slug: str) -> None:
+    from kagglesdk.benchmarks.types.benchmark_tasks_api_service import (
+        ApiBatchScheduleBenchmarkTaskRunsRequest,
+    )
+
+    with api.build_kaggle_client() as kaggle:
+        request = ApiBatchScheduleBenchmarkTaskRunsRequest()
+        request.task_slugs = [api._make_task_slug(task_id)]
+        request.model_version_slugs = [version_slug]
+        api.with_retry(
+            kaggle.benchmarks.benchmark_tasks_api_client
+            .batch_schedule_benchmark_task_runs
+        )(request)
+
+
+def _wait_for_new_kaggle_run(
+    api,
+    task_id: str,
+    version_slug: str,
+    known_ids: set[int],
+    status_cb: Any = None,
+) -> Any:
+    deadline = time.monotonic() + 900
+    last_state = None
+    while True:
+        with api.build_kaggle_client() as kaggle:
+            runs = api._fetch_task_runs(kaggle, task_id, models=[version_slug])
+        candidates = [run for run in runs if int(run.id) not in known_ids]
+        if candidates:
+            run = max(candidates, key=lambda item: int(item.id))
+            state_name = getattr(run.state, "name", str(run.state))
+            if status_cb and state_name != last_state:
+                last_state = state_name
+                status_cb(f"Run Kaggle: {state_name.rsplit('_', 1)[-1].title()}")
+            if state_name.endswith(_TERMINAL_SUFFIXES):
+                return run
+        if time.monotonic() > deadline:
+            raise TimeoutError("Run chat Kaggle melewati batas waktu 15 menit.")
+        time.sleep(6)
+
+
+def _kaggle_chat_turn_relay(
+    entry: dict[str, Any],
+    payload: ChatRequest,
+    status_cb: Any = None,
+) -> dict[str, Any]:
+    """Reuse one Kaggle task version for every chat turn."""
+    with _kaggle_chat_lock:
+        version_slug = entry.get("version_slug") or _version_slug(payload.model)
+        api = creds._get_api()
+        _set_kaggle_relay_pending(_kaggle_relay_payload(payload))
+        try:
+            with api.build_kaggle_client() as kaggle:
+                info = api._get_benchmark_task(
+                    KAGGLE_RELAY_TASK_ID, kaggle, allow_not_found=True
+                )
+            state_name = (
+                getattr(info.creation_state, "name", str(info.creation_state))
+                if info is not None
+                else None
+            )
+            failed_states = (
+                "_ERRORED",
+                "_VALIDATION_FAILED",
+                "_NO_MODEL_SPECIFIED",
+            )
+            created = info is None or (
+                state_name is not None and state_name.endswith(failed_states)
+            )
+            if status_cb:
+                status_cb(
+                    "Membuat sesi Kaggle (sekali)…"
+                    if created
+                    else "Menyiapkan sesi Kaggle…"
+                )
+            if created:
+                note = _push_kaggle_task_source(
+                    api,
+                    KAGGLE_RELAY_TASK_ID,
+                    _kaggle_relay_source(),
+                    validation_model_slug=version_slug,
+                )
+                logger.info("Relay task created (%s)", note)
+            elif not state_name.endswith("_COMPLETED"):
+                with api.build_kaggle_client() as kaggle:
+                    _wait_for_task_creation(api, kaggle, KAGGLE_RELAY_TASK_ID)
+
+            if status_cb:
+                status_cb(
+                    "Sesi siap; menjalankan pesan pertama…"
+                    if created
+                    else "Menjalankan di sesi Kaggle yang sama…"
+                )
+            known_ids: set[int] = set()
+            if not created:
+                known_ids = _kaggle_run_ids(api, KAGGLE_RELAY_TASK_ID, version_slug)
+                _schedule_kaggle_run(api, KAGGLE_RELAY_TASK_ID, version_slug)
+            run = _wait_for_new_kaggle_run(
+                api,
+                KAGGLE_RELAY_TASK_ID,
+                version_slug,
+                known_ids,
+                status_cb,
+            )
+            state_name = getattr(run.state, "name", str(run.state))
+            if state_name.endswith("_ERRORED"):
+                detail = getattr(run, "error_message", "") or "Run gagal."
+                raise RuntimeError(detail)
+
+            result = _download_kaggle_file(
+                api,
+                KAGGLE_RELAY_TASK_ID,
+                version_slug,
+                int(run.id),
+                "chat_result.json",
+            )
+            if result is None:
+                raise RuntimeError(
+                    "File hasil chat tidak ditemukan di artifact Kaggle."
+                )
+            tool_calls = result.get("tool_calls")
+            return {
+                "content": str(result.get("content") or ""),
+                "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
+                "finish_reason": str(result.get("finish_reason") or ""),
+                "prompt_tokens": int(result.get("input_tokens") or 0),
+                "completion_tokens": int(result.get("output_tokens") or 0),
+                "cost_usd": float(result.get("cost_usd") or 0),
+                "latency_ms": int(result.get("latency_ms") or 0),
+                "version_slug": version_slug,
+            }
+        finally:
+            _clear_kaggle_relay_pending()
+
+
+def _kaggle_chat_turn_legacy(
+    entry: dict[str, Any],
+    payload: ChatRequest,
+    status_cb: Any = None,
+) -> dict[str, Any]:
+    """Run one chat turn on Kaggle infrastructure and return its artifact.
+
+    Kaggle only exposes the full model catalog to notebook runs, so this is the
+    fallback used by the provider gateway for models that are not available
+    through the local Model Proxy token.  Runs are serialized because the
+    Kaggle CLI returns the most recent run for a task/model pair.
+    """
+    with _kaggle_chat_lock:
+        version_slug = entry.get("version_slug") or _version_slug(payload.model)
+        api = creds._get_api()
+        if status_cb:
+            status_cb("Mengirim task ke Kaggle…")
+        note = _push_kaggle_task_source(
+            api,
+            "kas-chat",
+            _kaggle_chat_source(payload),
+            validation_model_slug=version_slug,
+        )
+        validated = note == "validated"
+        if status_cb:
+            status_cb(
+                "Task divalidasi dengan model pilihan; mengambil hasil…"
+                if validated
+                else f"{note}; menjadwalkan run…"
+            )
+
+        if not validated:
+            from kagglesdk.benchmarks.types.benchmark_tasks_api_service import (
+                ApiBatchScheduleBenchmarkTaskRunsRequest,
+            )
+
+            with api.build_kaggle_client() as kaggle:
+                request = ApiBatchScheduleBenchmarkTaskRunsRequest()
+                request.task_slugs = [api._make_task_slug("kas-chat")]
+                request.model_version_slugs = [version_slug]
+                api.with_retry(
+                    kaggle.benchmarks.benchmark_tasks_api_client
+                    .batch_schedule_benchmark_task_runs
+                )(request)
+
+        deadline = time.monotonic() + 900
+        run = None
+        last_state = None
+        while True:
+            with api.build_kaggle_client() as kaggle:
+                runs = api._fetch_task_runs(kaggle, "kas-chat", models=[version_slug])
+            if runs:
+                run = runs[0]
+                state_name = getattr(run.state, "name", str(run.state))
+                if status_cb and state_name != last_state:
+                    last_state = state_name
+                    status_cb(f"Run Kaggle: {state_name.rsplit('_', 1)[-1].title()}")
+                if state_name.endswith(_TERMINAL_SUFFIXES):
+                    break
+            if time.monotonic() > deadline:
+                raise TimeoutError("Run chat Kaggle melewati batas waktu 15 menit.")
+            time.sleep(6)
+
+        if run is None:
+            raise RuntimeError("Run chat Kaggle tidak ditemukan.")
+        result = _download_kaggle_file(
+            api, "kas-chat", version_slug, int(run.id), "chat_result.json"
+        )
+        if result is None:
+            raise RuntimeError("File hasil chat tidak ditemukan di artifact Kaggle.")
+        tool_calls = result.get("tool_calls")
+        return {
+            "content": str(result.get("content") or ""),
+            "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
+            "finish_reason": str(result.get("finish_reason") or ""),
+            "prompt_tokens": int(result.get("input_tokens") or 0),
+            "completion_tokens": int(result.get("output_tokens") or 0),
+            "cost_usd": float(result.get("cost_usd") or 0),
+            "latency_ms": int(result.get("latency_ms") or 0),
+            "version_slug": version_slug,
+        }
+
+
+def kaggle_chat_turn(
+    entry: dict[str, Any],
+    payload: ChatRequest,
+    status_cb: Any = None,
+) -> dict[str, Any]:
+    """Run one chat turn, preferring a persistent Kaggle worker session."""
+    if _kaggle_relay_available():
+        worker_enabled = os.getenv("KAGGLE_CHAT_WORKER", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+        if worker_enabled:
+            try:
+                return _kaggle_chat_turn_worker(entry, payload, status_cb)
+            except _WorkerSetupError as exc:
+                logger.warning("Worker Kaggle gagal disiapkan: %s", exc)
+            except TimeoutError:
+                raise
+        try:
+            return _kaggle_chat_turn_relay(entry, payload, status_cb)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Relay Kaggle gagal: %s", exc)
+    return _kaggle_chat_turn_legacy(entry, payload, status_cb)
+
+
+KAGGLE_WORKER_TASK_ID = "kas-chat-worker-v3"
+_kaggle_worker_lock = threading.Lock()
+_worker_states: dict[str, dict[str, Any]] = {}
+_job_states: dict[str, dict[str, Any]] = {}
+_job_queues: dict[str, deque[str]] = {}
+_WORKER_LIFETIME = 14400
+_WORKER_IDLE_TIMEOUT = 7200
+_WORKER_START_TIMEOUT = 240
+_JOB_TIMEOUT = 90
+
+
+class _WorkerSetupError(RuntimeError):
+    """Raised before any chat job was submitted to a Kaggle worker."""
+
+
+def _check_relay_token(token: str) -> None:
+    if not hmac.compare_digest(token, _kaggle_relay_token()):
+        raise HTTPException(status_code=403, detail="Token relay tidak valid.")
+
+
+def _save_worker_state(model_slug: str, state: dict[str, Any]) -> None:
+    with _db_lock, db_connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO kaggle_workers
+                (model_slug, worker_id, ready, last_seen, started_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(model_slug) DO UPDATE SET
+                worker_id = excluded.worker_id,
+                ready = excluded.ready,
+                last_seen = excluded.last_seen,
+                started_at = excluded.started_at
+            """,
+            (
+                model_slug,
+                str(state.get("worker_id") or ""),
+                int(bool(state.get("ready"))),
+                float(state.get("last_seen") or time.time()),
+                float(state.get("started_at") or time.time()),
+            ),
+        )
+
+
+def _delete_worker_state(model_slug: str) -> None:
+    with _db_lock, db_connect() as conn:
+        conn.execute(
+            "DELETE FROM kaggle_workers WHERE model_slug = ?", (model_slug,)
+        )
+
+
+def _load_worker_states() -> None:
+    """Restore live workers after a server restart."""
+    if _worker_states:
+        return
+    now = time.time()
+    with _db_lock, db_connect() as conn:
+        rows = conn.execute("SELECT * FROM kaggle_workers").fetchall()
+    for row in rows:
+        model_slug = str(row["model_slug"])
+        expired = (
+            now - float(row["last_seen"]) > _WORKER_IDLE_TIMEOUT
+            or now - float(row["started_at"]) > _WORKER_LIFETIME
+        )
+        if expired:
+            _delete_worker_state(model_slug)
+            continue
+        with _kaggle_worker_lock:
+            _worker_states[model_slug] = {
+                "worker_id": str(row["worker_id"]),
+                "bootstrap": False,
+                "ready": bool(row["ready"]),
+                "last_seen": float(row["last_seen"]),
+                "started_at": float(row["started_at"]),
+            }
+    if rows:
+        logger.info("Restored %d Kaggle worker session(s)", len(rows))
+
+
+def _worker_invalidate(model_slug: str) -> None:
+    with _kaggle_worker_lock:
+        _worker_states.pop(model_slug, None)
+        queue = _job_queues.get(model_slug)
+        if queue is not None:
+            queue.clear()
+    _delete_worker_state(model_slug)
+
+
+def _kaggle_worker_source() -> str:
+    """Persistent notebook: polls for jobs and posts results back to us."""
+    return f'''import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import kaggle_benchmarks as kbench
+from kaggle_benchmarks import actors
+
+BASE = {PUBLIC_BASE_URL!r}
+TOKEN = {_kaggle_relay_token()!r}
+TASK_NAME = {KAGGLE_WORKER_TASK_ID!r}
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+
+def _request(method, path, params=None, data=None):
+    url = BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    payload = None
+    headers = {{"User-Agent": UA, "Accept": "application/json"}}
+    if data is not None:
+        payload = json.dumps(data).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        url, data=payload, headers=headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            raw = response.read().decode("utf-8")
+            return json.loads(raw) if raw else None
+    except Exception:
+        # Origin/Cloudflare may briefly fail (502) during a server restart.
+        # Never let a transient relay error kill the long-lived worker.
+        return None
+
+
+TOOL_DEFS = []
+
+{_kaggle_tool_code()}
+
+@kbench.task(
+    name={KAGGLE_WORKER_TASK_ID!r},
+    description="Persistent chat worker that handles many turns in one run.",
+)
+def chat_worker(llm):
+    model = str(getattr(llm, "model", "") or os.getenv("LLM_DEFAULT", ""))
+    model_slug = model.split("/")[-1].replace("@", "-")
+    config = _request(
+        "GET",
+        "/api/kaggle-chat/worker/config",
+        {{"token": TOKEN, "model": model_slug}},
+    )
+    if not config:
+        return
+    worker_id = str(config["worker_id"])
+
+    if config.get("bootstrap"):
+        # Validation run: consume the seed job and exit quickly.
+        _request(
+            "GET",
+            "/api/kaggle-chat/next",
+            {{"token": TOKEN, "model": model_slug, "worker_id": worker_id}},
+        )
+        _request(
+            "POST",
+            "/api/kaggle-chat/worker/stopped",
+            params={{"token": TOKEN, "model": model_slug, "worker_id": worker_id}},
+        )
+        return
+
+    _request(
+        "POST",
+        "/api/kaggle-chat/worker/ready",
+        params={{"token": TOKEN, "model": model_slug, "worker_id": worker_id}},
+        data={{"model": model_slug, "worker_id": worker_id}},
+    )
+    started = time.monotonic()
+    last_activity = started
+    last_heartbeat = 0.0
+    lifetime = int(config.get("lifetime", {_WORKER_LIFETIME}))
+    idle_timeout = int(config.get("idle_timeout", {_WORKER_IDLE_TIMEOUT}))
+
+    while (
+        time.monotonic() - started < lifetime
+        and time.monotonic() - last_activity < idle_timeout
+    ):
+        if time.monotonic() - last_heartbeat >= 10:
+            _request(
+                "POST",
+                "/api/kaggle-chat/worker/heartbeat",
+                params={{"token": TOKEN, "model": model_slug, "worker_id": worker_id}},
+                data={{"model": model_slug, "worker_id": worker_id}},
+            )
+            last_heartbeat = time.monotonic()
+        job = _request(
+            "GET",
+            "/api/kaggle-chat/next",
+            {{"token": TOKEN, "model": model_slug, "worker_id": worker_id}},
+        )
+        if job:
+            last_activity = time.monotonic()
+            if job.get("stop"):
+                break
+            data = job.get("payload") or {{}}
+            system = str(data.get("system") or "")
+            messages = data.get("messages") or []
+            tools = _build_tools(data.get("tools") or [])
+            with kbench.chats.new(TASK_NAME):
+                actors.user.send(messages[-1]["content"])
+                call_kwargs = {{"tools": tools}} if tools else {{}}
+                try:
+                    response = llm.respond(system=system or None, **call_kwargs)
+                except Exception:
+                    response = llm.respond(system=system or None)
+
+            calls = []
+            for tc in (getattr(response, "tool_calls", None) or []):
+                calls.append({{
+                    "id": getattr(tc, "call_id", None),
+                    "name": getattr(tc, "name", None),
+                    "arguments": getattr(tc, "arguments", {{}}),
+                }})
+            usage = getattr(response, "usage", None)
+            result = {{
+                "content": response.content,
+                "tool_calls": calls,
+                "finish_reason": "tool_calls" if calls else "stop",
+                "input_tokens": getattr(usage, "input_tokens", None),
+                "output_tokens": getattr(usage, "output_tokens", None),
+                "cost_usd": (
+                    getattr(usage, "total_cost_nanodollars", None) or 0
+                ) / 1_000_000_000,
+                "latency_ms": getattr(usage, "total_backend_latency_ms", None) or 0,
+            }}
+            _request(
+                "POST",
+                "/api/kaggle-chat/result",
+                params={{"token": TOKEN}},
+                data={{
+                    "job_id": job["id"],
+                    "worker_id": worker_id,
+                    "model": model_slug,
+                    "result": result,
+                }},
+            )
+        else:
+            time.sleep(2)
+
+    _request(
+        "POST",
+        "/api/kaggle-chat/worker/stopped",
+        params={{"token": TOKEN, "model": model_slug, "worker_id": worker_id}},
+    )
+
+
+chat_worker.run(kbench.llm)
+'''
+
+
+def _ensure_kaggle_worker(
+    api,
+    model_slug: str,
+    version_slug: str,
+    status_cb: Any = None,
+) -> dict[str, Any]:
+    with _kaggle_worker_lock:
+        state = _worker_states.get(model_slug)
+        if (
+            state
+            and state.get("ready")
+            and time.time() - state.get("last_seen", 0) < 90
+        ):
+            return state
+
+    try:
+        with api.build_kaggle_client() as kaggle:
+            info = api._get_benchmark_task(
+                KAGGLE_WORKER_TASK_ID, kaggle, allow_not_found=True
+            )
+        state_name = (
+            getattr(info.creation_state, "name", str(info.creation_state))
+            if info is not None
+            else None
+        )
+        failed_states = ("_ERRORED", "_VALIDATION_FAILED", "_NO_MODEL_SPECIFIED")
+        needs_create = info is None or (
+            state_name is not None and state_name.endswith(failed_states)
+        )
+        bootstrap_id = None
+        if needs_create:
+            bootstrap_id = uuid.uuid4().hex
+            with _kaggle_worker_lock:
+                _worker_states[model_slug] = {
+                    "worker_id": bootstrap_id,
+                    "bootstrap": True,
+                    "ready": False,
+                    "last_seen": time.time(),
+                    "started_at": time.time(),
+                }
+                _job_states[bootstrap_id] = {
+                    "status": "pending",
+                    "model": model_slug,
+                    "payload": {"bootstrap": True},
+                    "created": time.time(),
+                }
+                _job_queues.setdefault(model_slug, deque()).append(bootstrap_id)
+            if status_cb:
+                status_cb("Membuat sesi kerja Kaggle (sekali)…")
+            _push_kaggle_task_source(
+                api,
+                KAGGLE_WORKER_TASK_ID,
+                _kaggle_worker_source(),
+                validation_model_slug=version_slug,
+            )
+        elif state_name and not state_name.endswith("_COMPLETED"):
+            with api.build_kaggle_client() as kaggle:
+                _wait_for_task_creation(api, kaggle, KAGGLE_WORKER_TASK_ID)
+
+        worker_id = uuid.uuid4().hex
+        with _kaggle_worker_lock:
+            if bootstrap_id:
+                _job_states.pop(bootstrap_id, None)
+            state = {
+                "worker_id": worker_id,
+                "bootstrap": False,
+                "ready": False,
+                "last_seen": time.time(),
+                "started_at": time.time(),
+            }
+            _worker_states[model_slug] = state
+            _save_worker_state(model_slug, state)
+        if status_cb:
+            status_cb("Menjalankan worker Kaggle…")
+        _schedule_kaggle_run(api, KAGGLE_WORKER_TASK_ID, version_slug)
+    except Exception as exc:
+        _worker_invalidate(model_slug)
+        raise _WorkerSetupError(str(exc)) from exc
+
+    deadline = time.monotonic() + _WORKER_START_TIMEOUT
+    while time.monotonic() < deadline:
+        with _kaggle_worker_lock:
+            current = _worker_states.get(model_slug)
+            if (
+                current
+                and current.get("ready")
+                and time.time() - current.get("last_seen", 0) < 90
+            ):
+                return current
+        time.sleep(1)
+    _worker_invalidate(model_slug)
+    raise _WorkerSetupError("Worker Kaggle tidak siap dalam batas waktu.")
+
+
+def _kaggle_chat_turn_worker(
+    entry: dict[str, Any],
+    payload: ChatRequest,
+    status_cb: Any = None,
+) -> dict[str, Any]:
+    """Chat through a long-lived Kaggle worker; no run per message."""
+    version_slug = entry.get("version_slug") or _version_slug(payload.model)
+    model_slug = version_slug
+    api = creds._get_api()
+
+    for attempt in range(2):
+        state = _ensure_kaggle_worker(api, model_slug, version_slug, status_cb)
+        job_id = uuid.uuid4().hex
+        with _kaggle_worker_lock:
+            _job_states[job_id] = {
+                "status": "pending",
+                "model": model_slug,
+                "payload": _kaggle_relay_payload(payload),
+                "created": time.time(),
+            }
+            _job_queues.setdefault(model_slug, deque()).append(job_id)
+        if status_cb and attempt == 0:
+            status_cb("Mengirim ke sesi Kaggle yang aktif…")
+
+        result = None
+        deadline = time.monotonic() + _JOB_TIMEOUT
+        while time.monotonic() < deadline:
+            with _kaggle_worker_lock:
+                job = _job_states.get(job_id)
+                if job and job.get("status") == "done":
+                    result = job.get("result") or {}
+                    break
+                if job and job.get("status") == "error":
+                    raise RuntimeError(str(job.get("error") or "Worker gagal."))
+            time.sleep(0.4)
+        with _kaggle_worker_lock:
+            _job_states.pop(job_id, None)
+            if result is None:
+                queue = _job_queues.get(model_slug)
+                if queue is not None and job_id in queue:
+                    queue.remove(job_id)
+        if result is not None:
+            tool_calls = result.get("tool_calls")
+            return {
+                "content": str(result.get("content") or ""),
+                "tool_calls": tool_calls if isinstance(tool_calls, list) else [],
+                "finish_reason": str(result.get("finish_reason") or ""),
+                "prompt_tokens": int(result.get("input_tokens") or 0),
+                "completion_tokens": int(result.get("output_tokens") or 0),
+                "cost_usd": float(result.get("cost_usd") or 0),
+                "latency_ms": int(result.get("latency_ms") or 0),
+                "version_slug": version_slug,
+            }
+        _worker_invalidate(model_slug)
+    raise TimeoutError("Worker Kaggle tidak merespons tepat waktu.")
+
+
+@app.get("/api/kaggle-chat/worker/config")
+def kaggle_worker_config(token: str = "", model: str = "") -> JSONResponse:
+    _check_relay_token(token)
+    logger.info("Kaggle worker config requested for %s", model)
+    with _kaggle_worker_lock:
+        state = _worker_states.get(model)
+        if not state:
+            raise HTTPException(status_code=404, detail="Worker tidak terdaftar.")
+        payload = {
+            "worker_id": state["worker_id"],
+            "bootstrap": bool(state.get("bootstrap")),
+            "idle_timeout": _WORKER_IDLE_TIMEOUT,
+            "lifetime": _WORKER_LIFETIME,
+        }
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/kaggle-chat/worker/ready")
+@app.post("/api/kaggle-chat/worker/heartbeat")
+@app.post("/api/kaggle-chat/worker/stopped")
+def kaggle_worker_signal(
+    request: Request,
+    token: str = "",
+    model: str = "",
+    worker_id: str = "",
+    body: dict[str, Any] = Body(default={}),
+) -> JSONResponse:
+    _check_relay_token(token)
+    logger.info("Kaggle worker signal for %s (%s)", model, worker_id[:8])
+    path = request.url.path.rsplit("/", 1)[-1]
+    with _kaggle_worker_lock:
+        state = _worker_states.get(model)
+        if state and state.get("worker_id") == worker_id:
+            state["last_seen"] = time.time()
+            if path == "ready":
+                state["ready"] = True
+            elif path == "stopped":
+                state["ready"] = False
+            if path == "stopped":
+                _delete_worker_state(model)
+            else:
+                _save_worker_state(model, state)
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/kaggle-chat/result")
+def kaggle_worker_result(
+    token: str = "",
+    body: dict[str, Any] = Body(...),
+) -> JSONResponse:
+    _check_relay_token(token)
+    model = str(body.get("model") or "")
+    worker_id = str(body.get("worker_id") or "")
+    job_id = str(body.get("job_id") or "")
+    with _kaggle_worker_lock:
+        state = _worker_states.get(model)
+        if state and state.get("worker_id") != worker_id:
+            raise HTTPException(status_code=409, detail="Worker sudah usang.")
+        job = _job_states.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+        job["result"] = body.get("result") or {}
+        job["status"] = "done"
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/kaggle-chat/next")
+def kaggle_chat_next(
+    token: str = "",
+    model: str = "",
+    worker_id: str = "",
+) -> JSONResponse:
+    """Return the next pending chat job to a Kaggle relay or worker."""
+    _check_relay_token(token)
+
+    if model and worker_id:
+        with _kaggle_worker_lock:
+            state = _worker_states.get(model)
+            if state and state.get("worker_id") != worker_id:
+                raise HTTPException(status_code=409, detail="Worker sudah usang.")
+            queue = _job_queues.get(model)
+            while queue:
+                job_id = queue.popleft()
+                job = _job_states.get(job_id)
+                if job and job.get("status") == "pending":
+                    response = {
+                        "id": job_id,
+                        "payload": job.get("payload") or {},
+                        "bootstrap": bool((job.get("payload") or {}).get("bootstrap")),
+                    }
+                    return JSONResponse(
+                        response, headers={"Cache-Control": "no-store"}
+                    )
+        raise HTTPException(status_code=404, detail="Tidak ada pesan tertunda.")
+
+    with _kaggle_relay_lock:
+        payload = _kaggle_relay_pending
+    if payload is None:
+        raise HTTPException(status_code=404, detail="Tidak ada pesan tertunda.")
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/chat-kaggle")
 def chat_kaggle(payload: ChatRequest) -> StreamingResponse:
     """Chat with any catalog model by running one turn on Kaggle infrastructure."""
@@ -1669,13 +2824,11 @@ def chat_kaggle(payload: ChatRequest) -> StreamingResponse:
     if not payload.messages:
         raise HTTPException(status_code=400, detail="Pesan tidak boleh kosong.")
 
-    version_slug = entry.get("version_slug") or _version_slug(payload.model)
     events: queue.Queue = queue.Queue()
     started = time.perf_counter()
 
     def worker() -> None:
         try:
-            api = creds._get_api()
             events.put(
                 (
                     "meta",
@@ -1687,54 +2840,18 @@ def chat_kaggle(payload: ChatRequest) -> StreamingResponse:
                     },
                 )
             )
-            events.put(("status", {"message": "Mengirim task ke Kaggle…"}))
-            note = _push_kaggle_task_source(api, "kas-chat", _kaggle_chat_source(payload))
-            events.put(("status", {"message": f"{note}; menjadwalkan run…"}))
-
-            from kagglesdk.benchmarks.types.benchmark_tasks_api_service import (
-                ApiBatchScheduleBenchmarkTaskRunsRequest,
+            result = kaggle_chat_turn(
+                entry,
+                payload,
+                status_cb=lambda message: events.put(
+                    ("status", {"message": message})
+                ),
             )
-
-            with api.build_kaggle_client() as kaggle:
-                request = ApiBatchScheduleBenchmarkTaskRunsRequest()
-                request.task_slugs = [api._make_task_slug("kas-chat")]
-                request.model_version_slugs = [version_slug]
-                api.with_retry(
-                    kaggle.benchmarks.benchmark_tasks_api_client.batch_schedule_benchmark_task_runs
-                )(request)
-
-            deadline = time.monotonic() + 900
-            run = None
-            while True:
-                with api.build_kaggle_client() as kaggle:
-                    runs = api._fetch_task_runs(kaggle, "kas-chat", models=[version_slug])
-                if runs:
-                    run = runs[0]
-                    state_name = getattr(run.state, "name", str(run.state))
-                    events.put(
-                        (
-                            "status",
-                            {"message": f"Run Kaggle: {state_name.rsplit('_', 1)[-1].title()}"},
-                        )
-                    )
-                    if state_name.endswith(_TERMINAL_SUFFIXES):
-                        break
-                if time.monotonic() > deadline:
-                    raise TimeoutError("Run chat Kaggle melewati batas waktu 15 menit.")
-                time.sleep(6)
-
-            if run is None:
-                raise RuntimeError("Run chat Kaggle tidak ditemukan.")
-            result = _download_kaggle_file(
-                api, "kas-chat", version_slug, int(run.id), "chat_result.json"
-            )
-            if result is None:
-                raise RuntimeError("File hasil chat tidak ditemukan di artifact Kaggle.")
-            content = str(result.get("content") or "")
-            cost = float(result.get("cost_usd") or 0)
-            latency = int(result.get("latency_ms") or 0)
-            prompt_tokens = int(result.get("input_tokens") or 0)
-            completion_tokens = int(result.get("output_tokens") or 0)
+            content = result["content"]
+            prompt_tokens = result["prompt_tokens"]
+            completion_tokens = result["completion_tokens"]
+            cost = result["cost_usd"]
+            latency = result["latency_ms"]
             events.put(("delta", {"text": content}))
             events.put(
                 (
@@ -2079,13 +3196,707 @@ def kaggle_benchmark(payload: KaggleBenchmarkRequest) -> StreamingResponse:
     )
 
 
+# ---------------------------------------------------------------------------
+# Provider gateway bridge (OpenAI / Anthropic / Gemini)
+# ---------------------------------------------------------------------------
+
+
+def _provider_tool_names(tools: Any) -> set[str]:
+    names: set[str] = set()
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function") or {}
+        name = function.get("name") if isinstance(function, dict) else None
+        if name:
+            names.add(str(name))
+    return names
+
+
+def _provider_normalize_tool_calls(raw: Any, allowed: set[str]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return calls
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(
+            item.get("name")
+            or item.get("tool")
+            or (item.get("function") or {}).get("name")
+            or ""
+        )
+        if not name or (allowed and name not in allowed):
+            continue
+        arguments = item.get("arguments", item.get("args"))
+        if arguments is None:
+            arguments = {}
+        if isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except (TypeError, ValueError):
+                parsed = {"value": arguments}
+        else:
+            parsed = arguments
+        if not isinstance(parsed, dict):
+            parsed = {"value": parsed}
+        call_id = str(
+            item.get("id")
+            or item.get("call_id")
+            or f"call_{uuid.uuid4().hex[:24]}"
+        )
+        calls.append(
+            {
+                "id": call_id,
+                "name": name,
+                "arguments": json.dumps(parsed, ensure_ascii=False),
+            }
+        )
+    return calls
+
+
+def _provider_extract_json_objects(text: str) -> list[str]:
+    """Yield balanced top-level JSON objects found anywhere in *text*."""
+    candidates: list[str] = []
+    for fence in re.finditer(r"```(?:json)?\s*(.*?)```", text, re.S | re.I):
+        candidates.append(fence.group(1).strip())
+    for start, char in enumerate(text):
+        if char != "{":
+            continue
+        depth = 0
+        in_string = False
+        escaped = False
+        for end in range(start, len(text)):
+            current = text[end]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif current == "\\":
+                    escaped = True
+                elif current == '"':
+                    in_string = False
+            elif current == '"':
+                in_string = True
+            elif current == "{":
+                depth += 1
+            elif current == "}":
+                depth -= 1
+                if depth == 0:
+                    candidates.append(text[start : end + 1])
+                    break
+    return candidates
+
+
+def _provider_parse_tool_calls(
+    content: str, tools: Any
+) -> tuple[str, list[dict[str, Any]]]:
+    """Extract JSON tool calls from a Kaggle chat completion."""
+    allowed = _provider_tool_names(tools)
+    text = str(content or "").strip()
+    candidates = [text] + _provider_extract_json_objects(text)
+    for candidate in candidates:
+        if not candidate or not candidate.lstrip().startswith("{"):
+            continue
+        try:
+            payload = json.loads(candidate)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if isinstance(payload.get("tool_calls"), list):
+            calls = _provider_normalize_tool_calls(payload["tool_calls"], allowed)
+            if calls:
+                return "", calls
+        if payload.get("name") and (not allowed or str(payload["name"]) in allowed):
+            calls = _provider_normalize_tool_calls([payload], allowed)
+            if calls:
+                return "", calls
+    return text, []
+
+
+class _ProviderTracker:
+    """Collects usage from the unified event stream for bookkeeping."""
+
+    def __init__(self) -> None:
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.cost_usd = 0.0
+        self.text_chars = 0
+        self.finish_reason: str | None = None
+        self.status = "ok"
+        self.detail = ""
+
+    def observe(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "text":
+            self.text_chars += len(str(event.get("text") or ""))
+        elif kind == "usage":
+            self.prompt_tokens = int(event.get("prompt_tokens") or 0)
+            self.completion_tokens = int(event.get("completion_tokens") or 0)
+            self.cost_usd = float(event.get("cost_usd") or 0)
+        elif kind == "done":
+            self.finish_reason = str(event.get("finish_reason") or "stop")
+        elif kind == "error":
+            self.status = "error"
+            self.detail = str(event.get("message") or "error")
+
+
+class ProviderBridge:
+    """Adapter between the protocol gateway and Kaggle Model Proxy / Kaggle runs."""
+
+    def list_models(self) -> list[dict[str, Any]]:
+        statuses = model_statuses()
+        items: list[dict[str, Any]] = []
+        for model in get_catalog():
+            row = statuses.get(model["slug"], {})
+            available = row.get("available")
+            items.append(
+                {
+                    **model,
+                    "available": None if available is None else bool(available),
+                }
+            )
+        return items
+
+    def default_model(self) -> dict[str, Any] | None:
+        preferred = os.getenv("PROVIDER_DEFAULT_MODEL", "google/gemini-3.5-flash-lite")
+        entry = self.resolve_model(preferred)
+        if entry is not None:
+            return entry
+        models = self.list_models()
+        return models[0] if models else None
+
+    def resolve_model(self, value: str) -> dict[str, Any] | None:
+        from urllib.parse import unquote
+
+        raw = unquote(str(value or "").strip())
+        if not raw:
+            return None
+        if raw.startswith("models/"):
+            raw = raw[len("models/") :]
+        if raw.startswith("/"):
+            raw = raw[1:]
+        candidates = {raw, raw.casefold()}
+        if ":" in raw and "/" not in raw:
+            candidates.add(raw.replace(":", "/", 1))
+        if raw.startswith("models/"):
+            candidates.add(raw[len("models/") :])
+
+        models = self.list_models()
+        aliases: dict[str, list[dict[str, Any]]] = {}
+
+        def add_alias(entry: dict[str, Any], alias: str | None) -> None:
+            clean = str(alias or "").strip()
+            if not clean:
+                return
+            aliases.setdefault(clean.casefold(), []).append(entry)
+
+        for entry in models:
+            slug = str(entry["slug"])
+            version = str(entry.get("version_slug") or "")
+            name = str(entry.get("name") or "")
+            tail = slug.split("/")[-1]
+            variants = {
+                slug,
+                version,
+                name,
+                tail,
+                tail.replace("@", "-"),
+                tail.split("@")[0],
+            }
+            for variant in variants:
+                add_alias(entry, variant)
+            # "google:gemini-x" and "provider/model-without-revision" aliases.
+            if "/" in slug:
+                provider, model_tail = slug.split("/", 1)
+                add_alias(entry, f"{provider}:{model_tail}")
+                add_alias(entry, f"{provider}/{model_tail.split('@')[0]}")
+
+        for candidate in candidates:
+            matches = aliases.get(candidate.casefold()) or []
+            unique = {str(item["slug"]): item for item in matches}
+            if len(unique) == 1:
+                return next(iter(unique.values()))
+        # Last resort: match only the tail after "/" (e.g. "anthropic/claude-x").
+        if "/" in raw:
+            tail = raw.split("/")[-1]
+            matches = aliases.get(tail.casefold()) or []
+            unique = {str(item["slug"]): item for item in matches}
+            if len(unique) == 1:
+                return next(iter(unique.values()))
+        return None
+
+    def remote_fallback_enabled(self) -> bool:
+        value = os.getenv("PROVIDER_REMOTE_FALLBACK", "auto").strip().lower()
+        return KBENCH_AVAILABLE and value not in {
+            "0",
+            "false",
+            "off",
+            "no",
+            "local",
+            "disabled",
+        }
+
+    def quota_error(self) -> str | None:
+        try:
+            data = creds.quota()
+        except Exception:  # noqa: BLE001
+            return None
+        monthly = data.get("monthly") if isinstance(data, dict) else None
+        if not monthly:
+            return None
+        try:
+            remaining = float(monthly.get("remaining_usd", 1))
+        except (TypeError, ValueError):
+            return None
+        if remaining < 0.005:
+            return (
+                "Sisa kuota bulanan kurang dari $0.005. Tunggu reset kuota "
+                "Kaggle lalu coba lagi."
+            )
+        return None
+
+    # -- routing ---------------------------------------------------------
+
+    def stream(self, request_data: dict[str, Any]) -> Iterable[dict[str, Any]]:
+        entry = self.resolve_model(str(request_data.get("model") or ""))
+        if entry is None:
+            yield {
+                "type": "error",
+                "status": 404,
+                "code": "model_not_found",
+                "message": (
+                    "Model tidak dikenal. Lihat GET /v1/models untuk daftar "
+                    "model yang tersedia."
+                ),
+            }
+            return
+        request_data["model"] = entry["slug"]
+
+        tracker = _ProviderTracker()
+        started = time.perf_counter()
+        used_remote = False
+        emitted = False
+        force_remote = os.getenv("PROVIDER_REMOTE_ALL", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "all",
+        }
+        status_row = model_statuses().get(entry["slug"], {})
+        use_remote = force_remote or (
+            self.remote_fallback_enabled() and status_row.get("available") == 0
+        )
+
+        try:
+            if use_remote:
+                used_remote = True
+                events = self._remote_events(request_data, entry)
+            else:
+                events = self._local_events(request_data)
+            try:
+                for event in events:
+                    tracker.observe(event)
+                    emitted = True
+                    yield event
+            except GeneratorExit:
+                tracker.status = "aborted"
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if (
+                    not emitted
+                    and self.remote_fallback_enabled()
+                    and _provider_model_unavailable(exc)
+                ):
+                    used_remote = True
+                    logger.info(
+                        "Provider: %s tidak tersedia lokal, beralih ke Kaggle: %s",
+                        entry["slug"],
+                        exc,
+                    )
+                    yield {
+                        "type": "status",
+                        "message": "Model dialihkan ke infrastruktur Kaggle…",
+                    }
+                    for event in self._remote_events(request_data, entry):
+                        tracker.observe(event)
+                        emitted = True
+                        yield event
+                else:
+                    message = friendly_error(exc)
+                    tracker.status = "error"
+                    tracker.detail = message[:300]
+                    logger.warning(
+                        "Provider stream error (%s): %s", entry["slug"], exc
+                    )
+                    yield {
+                        "type": "error",
+                        "status": _provider_error_status(exc),
+                        "message": message,
+                    }
+        finally:
+            if not tracker.prompt_tokens:
+                tracker.prompt_tokens = provider_gateway.estimate_messages_tokens(
+                    request_data.get("messages") or []
+                )
+            if not tracker.completion_tokens and tracker.text_chars:
+                tracker.completion_tokens = max(1, (tracker.text_chars + 3) // 4)
+            record_request(
+                kind=str(request_data.get("_kind") or "api"),
+                model=entry["slug"],
+                prompt_tokens=tracker.prompt_tokens,
+                completion_tokens=tracker.completion_tokens,
+                cost_usd=tracker.cost_usd,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                status=tracker.status,
+                detail=tracker.detail
+                or ("remote" if used_remote else "local"),
+                api_key_id=request_data.get("_api_key_id"),
+            )
+
+    # -- local Model Proxy ------------------------------------------------
+
+    def _openai_kwargs(self, request_data: dict[str, Any]) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": request_data["model"],
+            "messages": request_data["messages"],
+            "max_tokens": int(request_data.get("max_tokens") or 2048),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if request_data.get("temperature") is not None:
+            kwargs["temperature"] = float(request_data["temperature"])
+        if request_data.get("top_p") is not None:
+            kwargs["top_p"] = float(request_data["top_p"])
+        if request_data.get("stop"):
+            kwargs["stop"] = request_data["stop"]
+        if request_data.get("tools"):
+            kwargs["tools"] = request_data["tools"]
+            if request_data.get("tool_choice"):
+                kwargs["tool_choice"] = request_data["tool_choice"]
+        if request_data.get("reasoning_effort"):
+            kwargs["reasoning_effort"] = request_data["reasoning_effort"]
+        return kwargs
+
+    def _open_local_stream(self, request_data: dict[str, Any]):
+        kwargs = self._openai_kwargs(request_data)
+        last_error: Exception | None = None
+        for attempt in range(6):
+            try:
+                return make_client(timeout=180).chat.completions.create(**kwargs)
+            except openai.AuthenticationError as exc:
+                last_error = exc
+                if attempt == 0:
+                    creds.refresh(force=True)
+                    continue
+                raise
+            except openai.BadRequestError as exc:
+                last_error = exc
+                text = str(exc).lower()
+                changed = False
+                if "reasoning_effort" in kwargs and "reasoning" in text:
+                    kwargs.pop("reasoning_effort", None)
+                    changed = True
+                elif "stream_options" in kwargs and (
+                    "stream_options" in text or "include_usage" in text
+                ):
+                    kwargs.pop("stream_options", None)
+                    changed = True
+                elif "max_completion_tokens" in text and "max_tokens" in kwargs:
+                    kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
+                    changed = True
+                elif "max_tokens" in text and "max_completion_tokens" in kwargs:
+                    kwargs["max_tokens"] = kwargs.pop("max_completion_tokens")
+                    changed = True
+                elif "temperature" in text and "temperature" in kwargs:
+                    kwargs.pop("temperature", None)
+                    changed = True
+                elif "top_p" in text and "top_p" in kwargs:
+                    kwargs.pop("top_p", None)
+                    changed = True
+                elif "stop" in text and "stop" in kwargs:
+                    kwargs.pop("stop", None)
+                    changed = True
+                if changed:
+                    continue
+                raise
+        if last_error:
+            raise last_error
+        raise RuntimeError("Tidak bisa membuka stream Model Proxy.")
+
+    def _local_events(
+        self, request_data: dict[str, Any]
+    ) -> Iterable[dict[str, Any]]:
+        stream = self._open_local_stream(request_data)
+        finish_reason: str | None = None
+        for chunk in stream:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                prompt_tokens, completion_tokens = usage_tokens(usage)
+                yield {
+                    "type": "usage",
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "cost_usd": cost_from_usage(usage),
+                }
+            for choice in getattr(chunk, "choices", None) or []:
+                delta = getattr(choice, "delta", None)
+                if delta is not None:
+                    reasoning = getattr(delta, "reasoning_content", None) or getattr(
+                        delta, "reasoning", None
+                    )
+                    if reasoning:
+                        yield {"type": "reasoning", "text": reasoning}
+                    text = getattr(delta, "content", None)
+                    if text:
+                        yield {"type": "text", "text": text}
+                    for position, call in enumerate(
+                        getattr(delta, "tool_calls", None) or []
+                    ):
+                        function = getattr(call, "function", None)
+                        yield {
+                            "type": "tool_call",
+                            "index": getattr(call, "index", position) or position,
+                            "id": getattr(call, "id", None),
+                            "name": getattr(function, "name", None),
+                            "arguments": getattr(function, "arguments", None) or "",
+                        }
+                    legacy = getattr(delta, "function_call", None)
+                    if legacy is not None:
+                        yield {
+                            "type": "tool_call",
+                            "index": 0,
+                            "id": None,
+                            "name": getattr(legacy, "name", None),
+                            "arguments": getattr(legacy, "arguments", None) or "",
+                        }
+                finish = getattr(choice, "finish_reason", None)
+                if finish:
+                    finish_reason = finish
+        yield {"type": "done", "finish_reason": finish_reason or "stop"}
+
+    # -- Kaggle fallback (full model catalog) -----------------------------
+
+    def _remote_payload(
+        self, request_data: dict[str, Any], entry: dict[str, Any]
+    ) -> ChatRequest | None:
+        system_parts: list[str] = []
+        chat: list[ChatMessage] = []
+        for message in request_data.get("messages") or []:
+            role = str(message.get("role") or "user")
+            text = provider_gateway.content_text(message.get("content"))
+            if role == "system":
+                if text.strip():
+                    system_parts.append(text.strip())
+            elif role == "tool":
+                if text.strip():
+                    chat.append(
+                        ChatMessage(role="user", content=f"Hasil tool:\n{text}"[:24000])
+                    )
+            elif role in ("user", "assistant"):
+                if role == "assistant":
+                    calls = message.get("tool_calls")
+                    if isinstance(calls, list) and calls:
+                        summaries = []
+                        for call in calls:
+                            function = call.get("function") or {}
+                            name = function.get("name") or call.get("name") or "tool"
+                            args = function.get("arguments") or call.get("arguments") or "{}"
+                            summaries.append(f"{name}({args})")
+                        text = (text + "\n[tool_calls: " + ", ".join(summaries) + "]").strip()
+                if text.strip():
+                    chat.append(ChatMessage(role=role, content=text[:24000]))
+        if not chat:
+            return None
+        if chat[-1].role != "user":
+            chat.append(ChatMessage(role="user", content="Lanjutkan."))
+        effort = str(request_data.get("reasoning_effort") or "").strip().lower()
+        if effort not in {"low", "medium", "high"}:
+            effort = None
+        return ChatRequest(
+            model=entry["slug"],
+            messages=chat[-40:],
+            system=("\n\n".join(system_parts)[:8000] or None),
+            max_tokens=min(MAX_CHAT_TOKENS, int(request_data.get("max_tokens") or 2048)),
+            reasoning_effort=effort,
+            tools=request_data.get("tools") or None,
+            tool_choice=request_data.get("tool_choice"),
+        )
+
+    def _remote_events(
+        self, request_data: dict[str, Any], entry: dict[str, Any]
+    ) -> Iterable[dict[str, Any]]:
+        payload = self._remote_payload(request_data, entry)
+        if payload is None:
+            yield {
+                "type": "error",
+                "status": 400,
+                "message": "Pesan terakhir harus berupa teks dari user.",
+            }
+            return
+
+        events: queue.Queue = queue.Queue()
+
+        def status_cb(message: str) -> None:
+            events.put(("status", message))
+
+        def worker() -> None:
+            try:
+                result = kaggle_chat_turn(entry, payload, status_cb=status_cb)
+                events.put(("result", result))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Provider Kaggle fallback failed")
+                events.put(("error", friendly_error(exc)))
+            finally:
+                events.put(None)
+
+        threading.Thread(
+            target=worker, daemon=True, name="provider-kaggle-chat"
+        ).start()
+
+        result: dict[str, Any] | None = None
+        while True:
+            try:
+                item = events.get(timeout=15)
+            except queue.Empty:
+                yield {"type": "ping"}
+                continue
+            if item is None:
+                break
+            kind, data = item
+            if kind == "status":
+                yield {"type": "status", "message": data}
+            elif kind == "error":
+                yield {"type": "error", "status": 502, "message": data}
+                return
+            elif kind == "result":
+                result = data
+                break
+
+        if result is None:
+            yield {
+                "type": "error",
+                "status": 502,
+                "message": "Run Kaggle tidak mengembalikan hasil.",
+            }
+            return
+        tools = request_data.get("tools")
+        calls = _provider_normalize_tool_calls(
+            result.get("tool_calls") or [], _provider_tool_names(tools)
+        )
+        content = str(result.get("content") or "")
+        if not calls and tools:
+            content, calls = _provider_parse_tool_calls(content, tools)
+        for index in range(0, len(content), 240):
+            yield {"type": "text", "text": content[index : index + 240]}
+        for index, call in enumerate(calls):
+            yield {
+                "type": "tool_call",
+                "index": index,
+                "id": call["id"],
+                "name": call["name"],
+                "arguments": call["arguments"],
+            }
+        yield {
+            "type": "usage",
+            "prompt_tokens": int(result.get("prompt_tokens") or 0),
+            "completion_tokens": int(result.get("completion_tokens") or 0),
+            "cost_usd": float(result.get("cost_usd") or 0),
+        }
+        finish_reason = str(result.get("finish_reason") or "")
+        yield {
+            "type": "done",
+            "finish_reason": finish_reason or ("tool_calls" if calls else "stop"),
+        }
+
+
+def _provider_error_status(exc: Exception) -> int:
+    if isinstance(exc, openai.AuthenticationError):
+        return 401
+    if isinstance(exc, openai.PermissionDeniedError):
+        return 403
+    if isinstance(exc, openai.NotFoundError):
+        return 404
+    if isinstance(exc, openai.RateLimitError):
+        return 429
+    if isinstance(exc, openai.BadRequestError):
+        return 400
+    if isinstance(exc, (openai.APITimeoutError, TimeoutError)):
+        return 504
+    return 500
+
+
+def _provider_model_unavailable(exc: Exception) -> bool:
+    if isinstance(exc, (openai.NotFoundError, openai.PermissionDeniedError)):
+        return True
+    if isinstance(exc, openai.AuthenticationError):
+        return True
+    if isinstance(exc, openai.BadRequestError):
+        text = str(exc).lower()
+        return any(
+            marker in text
+            for marker in (
+                "model not found",
+                "model_not_found",
+                "does not exist",
+                "not available",
+                "unsupported model",
+                "no access to model",
+            )
+        )
+    return False
+
+
+provider_gateway.register(
+    app,
+    ProviderBridge(),
+    db_path=DB_PATH,
+    base_url=PUBLIC_BASE_URL,
+)
+
+# The provider protocols are authenticated with API keys.  The original
+# dashboard endpoints also spend Kaggle quota, so they are restricted to the
+# same admin access (ADMIN_TOKEN, or a direct local/private request).  Public
+# clients should use /v1/... and /v1beta/... with a generated API key.
+PROTECTED_STUDIO_PATHS = {
+    "/api/chat",
+    "/api/chat-kaggle",
+    "/api/benchmark",
+    "/api/kaggle-benchmark",
+    "/api/models/refresh",
+    "/api/refresh",
+}
+
+
+@app.middleware("http")
+async def protect_studio_api(request: Request, call_next):  # type: ignore[no-untyped-def]
+    if (
+        request.method != "OPTIONS"
+        and request.url.path in PROTECTED_STUDIO_PATHS
+        and not provider_gateway.admin_allowed(request)
+    ):
+        return JSONResponse(
+            {
+                "detail": (
+                    "Endpoint ini memakai kuota Kaggle dan hanya tersedia untuk "
+                    "admin. Set ADMIN_TOKEN lalu simpan di tab API, atau pakai "
+                    "endpoint /v1/... dengan token API."
+                )
+            },
+            status_code=401,
+        )
+    return await call_next(request)
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    _load_worker_states()
     start_background_tasks()
 
 
 if __name__ == "__main__":
     init_db()
+    _load_worker_states()
     start_background_tasks()
     uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")

@@ -6,10 +6,12 @@ resmi [Kaggle/kaggle-benchmarks](https://github.com/Kaggle/kaggle-benchmarks).
 
 Fitur:
 
+- **Provider API** — gateway dengan protokol **OpenAI**, **Claude (Anthropic)**, dan **Gemini** di `https://llm.riau.ai/`, melayani **semua model** katalog Kaggle.
+- **Token API** — buat, rotate, dan cabut token (`sk-rio-…`) dari dashboard atau CLI; hanya hash token yang disimpan.
 - **Dashboard kuota** — sisa bulanan/harian, biaya aktual per request, reset time.
 - **Chat streaming multi-model** — pilih model, system prompt, max tokens, reasoning effort; setiap jawaban menampilkan token, latensi, dan biaya.
 - **Benchmark** — menjalankan task asli `kaggle-benchmarks` (`@kbench.task` + assertions) ke beberapa model sekaligus, lengkap dengan matriks pass/fail, biaya, dan durasi.
-- **Model catalog** — 20 model Kaggle, status ketersediaan di-probe otomatis, estimasi harga input/output per 1M token.
+- **Model catalog** — semua model dari katalog Kaggle, status ketersediaan di-probe otomatis, estimasi harga input/output per 1M token.
 - **Auto-refresh token** — token Model Proxy berumur ~2 jam; aplikasi membuat token baru lewat Kaggle API sebelum kedaluwarsa.
 
 ## Jalankan
@@ -53,6 +55,144 @@ instalasi global.
 3. Token disimpan di `data/credentials.json` dengan permission `0600` dan tidak pernah dikirim ke frontend.
 4. Sebelum request, token dicek; jika tersisa < 15 menit, token diperbarui otomatis.
 
+## Provider API — `https://llm.riau.ai/`
+
+Aplikasi ini juga berfungsi sebagai **provider LLM** yang bisa dipakai SDK
+OpenAI, Claude/Anthropic, dan Gemini. Satu katalog model, tiga protokol:
+
+| Protokol | Endpoint utama | Autentikasi |
+| --- | --- | --- |
+| OpenAI Chat Completions | `POST /v1/chat/completions`, `GET /v1/models` | `Authorization: Bearer sk-rio-…` |
+| Claude / Anthropic Messages | `POST /v1/messages`, `POST /v1/messages/count_tokens` | `x-api-key: sk-rio-…` |
+| Gemini generateContent | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `GET /v1beta/models` | `x-goog-api-key: sk-rio-…` atau `?key=sk-rio-…` |
+
+Base URL default adalah `https://llm.riau.ai` dan dapat diubah lewat
+`PUBLIC_BASE_URL`. Semua model katalog Kaggle muncul di ketiga endpoint model
+list, termasuk model yang tidak tersedia lewat token Model Proxy lokal.
+
+### Membuat token
+
+Langsung dari dashboard: buka tab **API** lalu klik **Generate token**. Token
+hanya ditampilkan sekali.
+
+Atau lewat terminal (berguna untuk deployment publik):
+
+```bash
+python3 manage.py create-key "laptop" --days 30
+python3 manage.py list-keys
+python3 manage.py rotate-key 1
+python3 manage.py revoke-key 1
+```
+
+Token disimpan sebagai hash SHA-256 di `data/studio.db`; token asli tidak bisa
+dibaca lagi dari server. Setiap token punya statistik request, token, dan biaya
+sendiri.
+
+### Contoh
+
+OpenAI Python:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://llm.riau.ai/v1",
+    api_key="sk-rio-...",
+)
+response = client.chat.completions.create(
+    model="google/gemini-3.5-flash-lite",
+    messages=[{"role": "user", "content": "Halo!"}],
+)
+print(response.choices[0].message.content)
+```
+
+Claude / Anthropic Python:
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="https://llm.riau.ai",
+    api_key="sk-rio-...",
+)
+message = client.messages.create(
+    model="anthropic/claude-sonnet-5@default",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Halo!"}],
+)
+print(message.content[0].text)
+```
+
+Gemini Python:
+
+```python
+from google import genai
+
+client = genai.Client(
+    api_key="sk-rio-...",
+    http_options={"base_url": "https://llm.riau.ai"},
+)
+response = client.models.generate_content(
+    model="google/gemini-3.8-flash",
+    contents="Halo!",
+)
+print(response.text)
+```
+
+Streaming dan tool/function calling diterjemahkan untuk ketiga protokol. Untuk
+model yang berjalan lokal, streaming berasal langsung dari Model Proxy. Gunakan
+nama model persis dari `GET /v1/models` (atau tab **Models**).
+
+### Semua model
+
+- Model yang diizinkan token Model Proxy lokal berjalan cepat dan streaming.
+- Model lain otomatis dialihkan ke infrastruktur Kaggle (task `kas-chat`).
+  Fallback ini **bukan streaming token-per-token** dan biasanya memakan waktu
+  sekitar satu menit per request. Request fallback diserialisasi agar run
+  Kaggle tidak bertabrakan.
+- **Tool/function calling bekerja untuk semua model.** Model lokal memakai
+  function calling native Model Proxy; model fallback Kaggle memakai function
+  calling native kbench (skema OpenAI diterjemahkan ke callable di notebook).
+  Bila backend menolak `tools`, gateway otomatis memakai instruksi JSON sebagai
+  fallback. `tool_choice` (`auto`, `required`, `none`, dan tool tertentu) ikut
+  diteruskan. Percakapan lanjutan dengan `role: "tool"` juga didukung.
+- `PROVIDER_REMOTE_FALLBACK=0` mematikan fallback (hanya subset lokal).
+- `PROVIDER_REMOTE_ALL=1` memaksa semua model lewat Kaggle.
+- `PROVIDER_MAX_TOKENS` mengatur batas output (default `16384`).
+
+### Deployment publik
+
+Set `ADMIN_TOKEN` agar halaman token bisa dikelola dari domain publik, lalu
+jalankan aplikasi di belakang reverse proxy TLS:
+
+```bash
+export ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export PUBLIC_BASE_URL="https://llm.riau.ai"
+uvicorn app:app --host 127.0.0.1 --port 8000
+```
+
+Contoh reverse proxy TLS:
+
+- Cloudflare Tunnel: `deploy/cloudflared.yml` (hostname `llm.riau.ai` → `127.0.0.1:8000`).
+- Caddy dengan sertifikat otomatis: `deploy/Caddyfile`.
+
+```bash
+caddy run --config deploy/Caddyfile
+# atau, bila memakai Cloudflare Tunnel:
+cloudflared tunnel run <nama-tunnel> --config deploy/cloudflared.yml
+```
+
+Tanpa `ADMIN_TOKEN`, endpoint admin hanya menerima request langsung dari
+localhost/private network. Di belakang reverse proxy (`X-Forwarded-For`),
+`ADMIN_TOKEN` selalu diwajibkan. Endpoint protokol (`/v1/...` dan
+`/v1beta/...`) selalu memerlukan token API yang dibuat di atas.
+
+Endpoint dashboard yang menghabiskan kuota (`/api/chat`, `/api/chat-kaggle`,
+`/api/benchmark`, `/api/kaggle-benchmark`, `/api/models/refresh`, `/api/refresh`)
+juga hanya tersedia untuk admin. Jika `ADMIN_TOKEN` diset, masukkan nilainya di
+tab **API** agar tab Chat dan Benchmark tetap bisa dipakai dari browser. Statistik
+kuota, usage, dan katalog tetap bisa dibaca tanpa token.
+
 ## Katalog & keterbatasan model
 
 Aplikasi mengambil **seluruh** katalog benchmark (40 model) dari
@@ -88,13 +228,23 @@ kaggle benchmarks tasks run NAMA_TASK -m SLUG_MODEL --wait
 
 Untuk **chat** dengan model di luar subset lokal, tab **Chat** juga punya mode
 **Kaggle**. Pilih mode tersebut, lalu model mana saja dari ke-40 katalog bisa
-digunakan. Setiap pesan dikirim sebagai satu task `kas-chat` ke Kaggle, dijalankan
-dengan model terpilih, lalu artifact `chat_result.json`-nya diunduh dan
-ditampilkan sebagai balasan (token, biaya, dan latensi ikut ditampilkan).
+digunakan. Aplikasi memakai **worker persisten** (`kas-chat-worker-v3`): satu
+task version dibuat sekali, lalu **satu run Kaggle tetap hidup** dan mengambil
+setiap pesan dari endpoint relay aplikasi. Pesan pertama perlu waktu untuk
+menyalakan worker (~25 detik); pesan berikutnya dalam sesi yang sama dibalas
+dalam **~1–3 detik** tanpa run atau versi task baru. Token, biaya, dan latensi
+tetap ditampilkan. Worker berhenti setelah menganggur 2 jam atau setelah
+4 jam berjalan, lalu pesan berikutnya menyalakan worker baru. State worker
+disimpan di SQLite, jadi restart server tidak perlu menyalakan worker lagi selama
+worker Kaggle masih hidup dan mengirim heartbeat. Validasi versi pertama
+diarahkan ke model pilihan, sehingga tidak ada run model default tambahan.
+Worker memerlukan `PUBLIC_BASE_URL` HTTPS yang bisa diakses Kaggle. Jika gagal
+disiapkan, aplikasi jatuh ke alur `kas-chat-relay` (satu run per pesan) atau ke
+alur task-per-pesan.
 
-Karena setiap giliran menjalankan task, mode ini **bukan streaming** dan
-membutuhkan waktu sekitar 1 menit per pesan. Mode **Lokal** tetap mendukung
-streaming SSE instan untuk 7 model yang diizinkan token lokal.
+Mode Kaggle **bukan streaming token-per-token**: balasan muncul setelah model
+selesai. Mode **Lokal** tetap mendukung streaming SSE instan untuk 7 model yang
+diizinkan token lokal.
 
 ## Kuota
 
@@ -112,12 +262,15 @@ sedangkan riwayat lokal (SQLite) dipakai untuk analisis per model.
 ```
 kaggle-ai-studio/
 ├── app.py                 # FastAPI: auth, quota, chat SSE, benchmark SSE, SQLite
+├── provider.py            # Gateway OpenAI / Anthropic / Gemini + manajemen token
+├── manage.py              # CLI: create/list/rotate/revoke token API
 ├── kbench_tasks.py        # task @kbench.task + assertions
 ├── static/
 │   ├── index.html
 │   ├── styles.css
 │   ├── app.js
 │   └── favicon.svg
+├── deploy/Caddyfile       # contoh reverse proxy TLS untuk llm.riau.ai
 ├── vendor/kaggle_benchmarks/   # library resmi (Apache 2.0)
 ├── data/                  # SQLite + credentials + kaggle_access_token (0600)
 ├── requirements.txt
@@ -138,12 +291,25 @@ kaggle-ai-studio/
 | GET | `/api/benchmark/tasks` | daftar task benchmark |
 | POST | `/api/benchmark` | SSE hasil benchmark |
 | GET | `/api/usage` | agregat pemakaian lokal |
+| GET | `/api/provider/info` | info gateway, base URL, protokol |
+| GET/POST | `/api/provider/keys` | daftar / buat token API |
+| POST | `/api/provider/keys/{id}/rotate` | rotate token |
+| DELETE | `/api/provider/keys/{id}` | cabut token |
+| POST | `/v1/chat/completions` | OpenAI Chat Completions |
+| GET | `/v1/models` | daftar model (OpenAI/Anthropic) |
+| POST | `/v1/messages` | Anthropic Messages |
+| POST | `/v1/messages/count_tokens` | estimasi token Anthropic |
+| GET | `/v1beta/models` | daftar model Gemini |
+| POST | `/v1beta/models/{model}:generateContent` | Gemini non-streaming |
+| POST | `/v1beta/models/{model}:streamGenerateContent` | Gemini streaming (SSE dengan `?alt=sse`) |
 
 ## Keamanan
 
 - Kode model pada task **Code Fix** dijalankan di subprocess `python -I` dengan allow-list AST (tanpa import/attribute/dunder), builtins terbatas, dan timeout 8 detik.
 - Tidak ada eksekusi kode model di proses utama.
-- Aplikasi ini untuk pemakaian lokal; jangan expose port 8000 ke publik tanpa autentikasi tambahan.
+- Token API provider disimpan hanya sebagai hash SHA-256; token asli hanya ditampilkan sekali saat dibuat.
+- Endpoint protokol selalu memerlukan token API. Endpoint admin dan endpoint dashboard yang memakai kuota memerlukan `ADMIN_TOKEN` saat diakses dari domain publik/reverse proxy; tanpa itu hanya localhost/private network yang diizinkan. Browser juga dibatasi ke request same-origin.
+- Jangan expose port 8000 ke publik tanpa reverse proxy TLS dan `ADMIN_TOKEN`.
 
 ## Lisensi
 
