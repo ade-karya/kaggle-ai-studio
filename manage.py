@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage API keys for the Kaggle AI Studio provider gateway.
+"""Manage API keys and OpenCode integration for the Kaggle AI Studio gateway.
 
 Examples
 --------
@@ -8,6 +8,7 @@ Examples
     python3 manage.py list-keys
     python3 manage.py revoke-key 3
     python3 manage.py rotate-key 3
+    python3 manage.py opencode-config --create-key
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
+import urllib.request
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
@@ -54,6 +57,142 @@ def _print_key(secret: str, item: dict) -> None:
     print(f"  Authorization: Bearer {secret}")
     print(f"  x-api-key: {secret}")
     print(f"  x-goog-api-key: {secret}")
+
+
+OPENCODE_NATIVE_PACKAGES = {
+    # org prefix -> (OpenCode runtime package, gateway URL suffix)
+    "anthropic": ("@opencode/ai/providers/anthropic", "/v1"),
+    "google": ("@opencode/ai/providers/google", "/v1beta"),
+    "openai": ("@opencode/ai/providers/openai/chat", "/v1"),
+}
+OPENCODE_PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible"
+
+
+def _opencode_config_path() -> Path:
+    root = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return root / "opencode" / "opencode.json"
+
+
+def _gateway_root(url: str) -> str:
+    root = url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    return root
+
+
+def _fetch_models(url: str) -> list[dict]:
+    endpoint = url.rstrip("/") + "/api/models"
+    try:
+        with urllib.request.urlopen(endpoint, timeout=30) as response:
+            payload = json.load(response)
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(
+            f"Tidak bisa membaca katalog dari {endpoint}: {exc}\n"
+            "Pastikan aplikasi berjalan (python3 app.py)."
+        ) from exc
+    models = payload.get("models") if isinstance(payload, dict) else payload
+    if not isinstance(models, list) or not models:
+        raise SystemExit("Katalog model kosong atau formatnya tidak dikenal.")
+    return [model for model in models if isinstance(model, dict) and model.get("slug")]
+
+
+def _opencode_model(model: dict, root: str) -> dict:
+    slug = str(model["slug"])
+    capabilities = model.get("capabilities") or {}
+    inputs = ["text"]
+    if capabilities.get("vision"):
+        inputs.append("image")
+    item: dict = {
+        "name": model.get("name") or slug,
+        "capabilities": {"tools": True, "input": inputs, "output": ["text"]},
+        "limit": {"context": 200000, "output": 16384},
+    }
+    input_rate = model.get("input_rate_per_mtok")
+    output_rate = model.get("output_rate_per_mtok")
+    if input_rate is not None and output_rate is not None:
+        item["cost"] = {
+            "input": float(input_rate),
+            "output": float(output_rate),
+        }
+    org = slug.split("/", 1)[0]
+    native = OPENCODE_NATIVE_PACKAGES.get(org)
+    if native:
+        package, suffix = native
+        item["package"] = package
+        item["settings"] = {"baseURL": root + suffix}
+    return item
+
+
+def command_opencode(args: argparse.Namespace) -> int:
+    root = _gateway_root(args.url)
+    models = _fetch_models(root)
+
+    api_key = args.api_key or os.getenv("KAGGLE_AI_STUDIO_API_KEY")
+    if not api_key:
+        if not args.create_key:
+            print(
+                "Token API belum diberikan. Gunakan --api-key, set "
+                "KAGGLE_AI_STUDIO_API_KEY, atau pakai --create-key.",
+                file=sys.stderr,
+            )
+            return 1
+        secret, _ = _store().create("OpenCode", None)
+        api_key = secret
+        # Keep stdout machine-readable for --stdout.
+        print("Token API baru untuk OpenCode dibuat.", file=sys.stderr)
+
+    provider = {
+        "name": "Kaggle AI Studio",
+        "env": ["KAGGLE_AI_STUDIO_API_KEY"],
+        "package": OPENCODE_PROVIDER_PACKAGE,
+        "settings": {"baseURL": root + "/v1", "apiKey": api_key},
+        "models": {
+            str(model["slug"]): _opencode_model(model, root) for model in models
+        },
+    }
+
+    path = Path(args.config).expanduser() if args.config else _opencode_config_path()
+    if path.exists():
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            print(f"Config {path} bukan JSON yang valid: {exc}", file=sys.stderr)
+            return 1
+    else:
+        config = {"$schema": "https://opencode.ai/config.json"}
+    providers = config.setdefault("providers", {})
+    if not isinstance(providers, dict):
+        print(f"Field 'providers' di {path} bukan object.", file=sys.stderr)
+        return 1
+    providers[args.provider_id] = provider
+    config.setdefault("$schema", "https://opencode.ai/config.json")
+
+    if args.stdout:
+        print(json.dumps(config, ensure_ascii=False, indent=2))
+        return 0
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        backup = path.with_name(path.name + ".bak")
+        shutil.copy2(path, backup)
+    path.write_text(
+        json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+    counts: dict[str, int] = {}
+    for model in models:
+        org = str(model["slug"]).split("/", 1)[0]
+        counts[org] = counts.get(org, 0) + 1
+    native = sum(counts.get(org, 0) for org in OPENCODE_NATIVE_PACKAGES)
+    print(f"Config OpenCode diperbarui: {path}")
+    print(f"Provider '{args.provider_id}': {len(models)} model ({native} native).")
+    print("Claude → Anthropic Messages, Gemini → Google GenAI, GPT → OpenAI Chat.")
+    print("Config dibaca otomatis oleh OpenCode; tidak perlu restart.")
+    return 0
 
 
 def command_create(args: argparse.Namespace) -> int:
@@ -122,6 +261,28 @@ def build_parser() -> argparse.ArgumentParser:
         description="Kelola token API untuk provider gateway Kaggle AI Studio."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    opencode = sub.add_parser(
+        "opencode-config",
+        help="tulis provider native Kaggle ke config OpenCode",
+    )
+    opencode.add_argument(
+        "--url", default="http://127.0.0.1:8000", help="base URL gateway"
+    )
+    opencode.add_argument("--api-key", help="token API gateway (sk-rio-...)")
+    opencode.add_argument(
+        "--create-key",
+        action="store_true",
+        help="buat token API baru bila --api-key tidak diberikan",
+    )
+    opencode.add_argument(
+        "--config", help="path config OpenCode (default ~/.config/opencode/opencode.json)"
+    )
+    opencode.add_argument("--provider-id", default="kaggle")
+    opencode.add_argument(
+        "--stdout", action="store_true", help="cetak config, jangan tulis file"
+    )
+    opencode.set_defaults(func=command_opencode)
 
     create = sub.add_parser("create-key", help="buat token API baru")
     create.add_argument("name", nargs="?", help="nama token")

@@ -39,7 +39,7 @@
     engine: null,
     probeRunning: false,
     modelFilter: "",
-    modelsAvailableOnly: false,
+    modelsAvailableOnly: localStorage.getItem("kas.models.availableOnly") !== "0",
     chat: {
       mode: localStorage.getItem("kas.chat.mode") || "local",
       messages: [],
@@ -154,6 +154,44 @@
     if (model.available === true) return { cls: "ok", label: "Tersedia" };
     if (model.available === false) return { cls: "bad", label: "Tidak tersedia" };
     return { cls: "unknown", label: "Belum dicek" };
+  }
+
+  const CAPABILITY_LABELS = {
+    tools: "Tools",
+    thinking: "Thinking",
+    vision: "Vision",
+    embedding: "Embedding",
+    decision: "Decision",
+  };
+
+  function capabilityState(model, key) {
+    if (!model) return null;
+    const value = model.capabilities?.[key];
+    if (value === true || value === false) return value;
+    if (key === "thinking") return Boolean(model.reasoning);
+    if (key === "tools") return true;
+    return null;
+  }
+
+  function capabilityBadges(model) {
+    if (!model) return "";
+    return Object.entries(CAPABILITY_LABELS)
+      .filter(([key]) => capabilityState(model, key))
+      .map(([key, label]) => `<span class="badge info" title="Capability: ${key}">${label}</span>`)
+      .join("");
+  }
+
+  function capabilityRow(model) {
+    return `<div class="model-card-capabilities">${Object.entries(CAPABILITY_LABELS)
+      .map(([key, label]) => {
+        const value = capabilityState(model, key);
+        const cls = value === true ? "on" : value === false ? "off" : "unknown";
+        const mark = value === true ? "✓" : value === false ? "—" : "?";
+        return `<span class="cap-chip ${cls}" title="${key}: ${
+          value === true ? "didukung" : value === false ? "tidak tersedia" : "belum diketahui"
+        }">${mark} ${label}</span>`;
+      })
+      .join("")}</div>`;
   }
 
   function modelBySlug(slug) {
@@ -730,7 +768,7 @@
             <select id="chat-model" class="select">${modelOptions(state.chat.model, state.chat.mode)}</select>
             <div class="model-meta" id="chat-model-meta">
               <span class="badge ${status.cls}">${status.label}</span>
-              ${model?.reasoning ? '<span class="badge info">reasoning</span>' : ""}
+              ${capabilityBadges(model)}
               ${model ? `<span class="badge muted">${escapeHtml(model.provider)}</span>` : ""}
             </div>
           </div>
@@ -899,9 +937,9 @@
         }
         const meta = $("#chat-model-meta");
         if (meta) {
-          meta.innerHTML = `<span class="badge ${status.cls}">${status.label}</span>${
-            model?.reasoning ? '<span class="badge info">reasoning</span>' : ""
-          }${model ? `<span class="badge muted">${escapeHtml(model.provider)}</span>` : ""}`;
+          meta.innerHTML = `<span class="badge ${status.cls}">${status.label}</span>${capabilityBadges(model)}${
+            model ? `<span class="badge muted">${escapeHtml(model.provider)}</span>` : ""
+          }`;
         }
       });
     }
@@ -1555,7 +1593,7 @@
       </div>
 
       ${
-        unavailable
+        unavailable && !state.modelsAvailableOnly
           ? `<div class="notice">
               <strong>${fmtInt(unavailable)} model belum bisa dipakai dengan token Model Proxy lokal.</strong>
               <span>Kaggle sengaja membatasi token lokal ke subset kecil. Untuk menjalankan task di semua model, pakai infrastruktur Kaggle:
@@ -1568,7 +1606,9 @@
         ${
           models.length
             ? models.map(modelCard).join("")
-            : `<div class="empty-state" style="grid-column:1/-1"><strong>Tidak ada model yang cocok</strong><span>Coba kata kunci lain.</span></div>`
+            : state.modelsAvailableOnly
+              ? `<div class="empty-state" style="grid-column:1/-1"><strong>Tidak ada model yang tersedia</strong><span>Token Model Proxy lokal sedang tidak bisa memakai model apa pun. Coba Refresh status atau lihat semua model.</span></div>`
+              : `<div class="empty-state" style="grid-column:1/-1"><strong>Tidak ada model yang cocok</strong><span>Coba kata kunci lain.</span></div>`
         }
       </div>
     `;
@@ -1588,6 +1628,10 @@
     $$('[data-model-filter]').forEach((button) => {
       button.addEventListener("click", () => {
         state.modelsAvailableOnly = button.dataset.modelFilter === "available";
+        localStorage.setItem(
+          "kas.models.availableOnly",
+          state.modelsAvailableOnly ? "1" : "0"
+        );
         renderModels();
       });
     });
@@ -1623,8 +1667,8 @@
       <div class="model-card-badges">
         <span class="badge ${status.cls}">${status.label}</span>
         <span class="badge muted">${escapeHtml(model.provider)}</span>
-        ${model.reasoning ? '<span class="badge info">reasoning</span>' : ""}
       </div>
+      ${capabilityRow(model)}
       <div class="model-card-stats">
         <div class="model-stat"><span>Input / 1M</span><strong>${
           model.input_rate_per_mtok != null ? fmtUSD(model.input_rate_per_mtok, { digits: 2 }) : "—"
@@ -1738,6 +1782,27 @@
     const fallback = info.remote_fallback
       ? `<span class="badge ok">Kaggle fallback aktif</span>`
       : `<span class="badge warn">Fallback nonaktif</span>`;
+    const capabilities = info.capabilities || Object.entries(CAPABILITY_LABELS).map(
+      ([key, name]) => ({ key, name, description: "", supported: key === "tools" })
+    );
+    const capabilityCards = capabilities
+      .map(
+        (item) => `<article class="card card-pad">
+          <div class="card-head">
+            <div><h3>${escapeHtml(item.name)}</h3></div>
+            <span class="badge ${item.supported ? "ok" : "warn"}">${
+              item.supported ? "Tersedia" : "Terbatas"
+            }</span>
+          </div>
+          <p class="tiny">${escapeHtml(
+            item.description || `Capability ${item.key} dari katalog gateway.`
+          )}</p>
+          <div class="tiny muted">${
+            item.total ? fmtInt(item.models || 0) + " / " + fmtInt(item.total) + " model" : "—"
+          }</div>
+        </article>`
+      )
+      .join("");
 
     const openaiCode = `from openai import OpenAI
 
@@ -1790,6 +1855,7 @@ print(response.text)`;
         </div>
         <div class="toolbar">
           ${fallback}
+          <a class="btn btn-ghost" href="/guide" target="_blank" rel="noopener">Dokumentasi API</a>
           <button id="provider-refresh" class="btn btn-ghost">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><path d="M20 4v6h-6"/></svg>
             Refresh
@@ -1816,6 +1882,16 @@ print(response.text)`;
           <div><span>Token aktif</span><strong>${fmtInt(active)}</strong></div>
           <div><span>Max output</span><strong>${fmtInt(info.max_tokens || 16384)}</strong></div>
         </div>
+      </section>
+
+      <section class="card card-pad">
+        <div class="card-head">
+          <div>
+            <h3>Capabilities</h3>
+            <p>Lima kemampuan gateway. Tools/Thinking/Vision berasal dari katalog; Embedding dan Decision belum punya endpoint khusus.</p>
+          </div>
+        </div>
+        <div class="grid three-col">${capabilityCards}</div>
       </section>
 
       ${p.error ? `<div class="notice error"><strong>Info provider gagal dimuat</strong><span>${escapeHtml(p.error)}</span></div>` : ""}

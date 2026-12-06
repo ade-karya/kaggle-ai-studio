@@ -2250,6 +2250,40 @@ input[type="range"]::-webkit-slider-thumb {
   gap: 5px;
 }
 
+.model-card-capabilities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+
+.cap-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.cap-chip.on {
+  color: #a7f3d0;
+  background: var(--green-soft);
+}
+
+.cap-chip.off {
+  color: var(--muted-2);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.cap-chip.unknown {
+  color: #fde68a;
+  background: var(--amber-soft);
+}
+
 .model-card-stats {
   display: grid;
   grid-template-columns: 1fr 1fr;

@@ -38,6 +38,29 @@ DEFAULT_BASE_URL = "https://llm.riau.ai"
 KEY_PREFIX = "sk-rio-"
 DEFAULT_MAX_TOKENS = int(os.getenv("PROVIDER_MAX_TOKENS", "16384"))
 
+CAPABILITY_LABELS = {
+    "tools": "Tools",
+    "thinking": "Thinking",
+    "vision": "Vision",
+    "embedding": "Embedding",
+    "decision": "Decision",
+}
+CAPABILITY_DESCRIPTIONS = {
+    "tools": "Function/tool calling — native atau fallback instruksi JSON.",
+    "thinking": "Reasoning effort (low/medium/high) dan reasoning_content.",
+    "vision": "Input gambar/video dari katalog (inputModalities Kaggle).",
+    "embedding": "Belum diekspos sebagai endpoint oleh gateway ini.",
+    "decision": "Label kapabilitas; belum ada endpoint khusus.",
+}
+
+
+def capability_map(entry: dict[str, Any]) -> dict[str, bool | None]:
+    raw = entry.get("capabilities")
+    return {
+        key: (bool(raw.get(key)) if isinstance(raw, dict) and raw.get(key) is not None else None)
+        for key in CAPABILITY_LABELS
+    }
+
 STREAM_HEADERS = {
     "Cache-Control": "no-cache",
     "Connection": "keep-alive",
@@ -527,6 +550,85 @@ def _raise_for_error(result: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Reasoning controls
+# ---------------------------------------------------------------------------
+
+_REASONING_LEVELS = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "default": "medium",
+    "high": "high",
+    "max": "high",
+    "xhigh": "high",
+}
+
+
+def _reasoning_level(value: Any) -> str | None:
+    return _REASONING_LEVELS.get(str(value or "").strip().lower())
+
+
+def _anthropic_reasoning_effort(body: dict[str, Any]) -> str | None:
+    """Map Claude's native thinking controls onto a backend effort level."""
+    output = body.get("output_config") or body.get("outputConfig")
+    if isinstance(output, dict):
+        effort = _reasoning_level(output.get("effort"))
+        if effort:
+            return effort
+    thinking = body.get("thinking")
+    if not isinstance(thinking, dict):
+        return None
+    if str(thinking.get("type") or "").strip().lower() in ("disabled", "none"):
+        return None
+    budget = thinking.get("budget_tokens")
+    try:
+        budget = int(budget)
+    except (TypeError, ValueError):
+        return "medium"
+    if budget <= 0:
+        return None
+    if budget <= 2048:
+        return "low"
+    if budget <= 8192:
+        return "medium"
+    return "high"
+
+
+def _gemini_thinking(body: dict[str, Any]) -> tuple[str | None, bool]:
+    """Return ``(effort, include_thoughts)`` from Gemini's thinkingConfig."""
+    config = body.get("generationConfig") or body.get("generation_config") or {}
+    if not isinstance(config, dict):
+        return None, False
+    thinking = config.get("thinkingConfig") or config.get("thinking_config") or {}
+    if not isinstance(thinking, dict):
+        return None, False
+    include = bool(
+        thinking.get("includeThoughts") or thinking.get("include_thoughts")
+    )
+    effort = _reasoning_level(
+        thinking.get("thinkingLevel") or thinking.get("thinking_level")
+    )
+    if effort:
+        return effort, include
+    budget = thinking.get("thinkingBudget")
+    if budget is None:
+        budget = thinking.get("thinking_budget")
+    try:
+        budget = int(budget) if budget is not None else None
+    except (TypeError, ValueError):
+        budget = None
+    if budget is None or budget == 0:
+        return None, include
+    if budget < 0:
+        return "medium", include
+    if budget <= 2048:
+        return "low", include
+    if budget <= 8192:
+        return "medium", include
+    return "high", include
+
+
+# ---------------------------------------------------------------------------
 # OpenAI adapter
 # ---------------------------------------------------------------------------
 
@@ -762,11 +864,14 @@ def anthropic_messages(raw: Any) -> list[dict[str, Any]]:
         blocks = _as_blocks(item.get("content"))
         if role == "assistant":
             texts: list[str] = []
+            reasoning: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             for block in blocks:
                 kind = block.get("type")
                 if kind == "text":
                     texts.append(str(block.get("text") or ""))
+                elif kind == "thinking":
+                    reasoning.append(str(block.get("thinking") or ""))
                 elif kind == "tool_use":
                     tool_input = block.get("input")
                     if isinstance(tool_input, str):
@@ -792,6 +897,10 @@ def anthropic_messages(raw: Any) -> list[dict[str, Any]]:
                 "role": "assistant",
                 "content": "\n".join(text for text in texts if text),
             }
+            if reasoning:
+                message["reasoning_content"] = "\n".join(
+                    part for part in reasoning if part
+                )
             if tool_calls:
                 message["tool_calls"] = tool_calls
             messages.append(message)
@@ -890,6 +999,14 @@ def _anthropic_stop_reason(finish: str | None, has_tools: bool) -> str:
 def _anthropic_response(result: dict[str, Any], model: str) -> dict[str, Any]:
     _raise_for_error(result)
     content: list[dict[str, Any]] = []
+    if result.get("reasoning"):
+        content.append(
+            {
+                "type": "thinking",
+                "thinking": result["reasoning"],
+                "signature": "",
+            }
+        )
     if result.get("text"):
         content.append({"type": "text", "text": result["text"]})
     for tool in result.get("tools") or []:
@@ -988,6 +1105,31 @@ def _anthropic_stream(
                     "type": "content_block_delta",
                     "index": current["index"],
                     "delta": {"type": "text_delta", "text": text},
+                },
+            )
+        elif kind == "reasoning":
+            text = str(event.get("text") or "")
+            if not text:
+                continue
+            if current is None or current["kind"] != "thinking":
+                if current is not None:
+                    yield _sse_event(
+                        "content_block_stop",
+                        {"type": "content_block_stop", "index": current["index"]},
+                    )
+                current = {"kind": "thinking", "index": next_index}
+                next_index += 1
+                emitted_block = True
+                yield start_block(
+                    current["index"], {"type": "thinking", "thinking": ""}
+                )
+            output_chars += len(text)
+            yield _sse_event(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": current["index"],
+                    "delta": {"type": "thinking_delta", "thinking": text},
                 },
             )
         elif kind == "tool_call":
@@ -1108,6 +1250,30 @@ def _gemini_image_url(part: dict[str, Any]) -> str | None:
     return None
 
 
+THOUGHT_SIGNATURE_MARKER = "__mpthought__"
+
+
+def _thought_signature(call_id: Any) -> str | None:
+    """Extract the Gemini thought signature embedded in a Model Proxy tool id.
+
+    Kaggle's Model Proxy encodes Gemini ``thoughtSignature`` values in the
+    OpenAI tool-call id as ``call_... __mpthought__ <signature>``.  Native
+    Gemini clients need the signature on the functionCall part, otherwise the
+    next turn is rejected with "Function call is missing a thought_signature".
+    """
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_MARKER not in call_id:
+        return None
+    signature = call_id.split(THOUGHT_SIGNATURE_MARKER, 1)[1].strip()
+    return signature or None
+
+
+def _gemini_tool_call_id(signature: Any) -> str:
+    call_id = f"call_{uuid.uuid4().hex[:24]}"
+    if isinstance(signature, str) and signature.strip():
+        return f"{call_id}{THOUGHT_SIGNATURE_MARKER}{signature.strip()}"
+    return call_id
+
+
 def _gemini_system(value: Any) -> str | None:
     if isinstance(value, str):
         return value or None
@@ -1140,13 +1306,21 @@ def gemini_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
         parts = _gemini_parts(content)
         if role == "model":
             texts: list[str] = []
+            thoughts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             for part in parts:
                 if part.get("text") is not None:
-                    texts.append(str(part.get("text") or ""))
+                    text = str(part.get("text") or "")
+                    if part.get("thought"):
+                        thoughts.append(text)
+                    else:
+                        texts.append(text)
                 function_call = part.get("functionCall") or part.get("function_call")
                 if isinstance(function_call, dict) and function_call.get("name"):
-                    call_id = f"call_{uuid.uuid4().hex[:24]}"
+                    signature = part.get("thoughtSignature") or part.get(
+                        "thought_signature"
+                    )
+                    call_id = _gemini_tool_call_id(signature)
                     name = str(function_call["name"])
                     pending_calls.setdefault(name, []).append(call_id)
                     arguments = function_call.get("args")
@@ -1166,6 +1340,10 @@ def gemini_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
                 "role": "assistant",
                 "content": "\n".join(text for text in texts if text),
             }
+            if thoughts:
+                message["reasoning_content"] = "\n".join(
+                    thought for thought in thoughts if thought
+                )
             if tool_calls:
                 message["tool_calls"] = tool_calls
             messages.append(message)
@@ -1291,17 +1469,21 @@ def _gemini_usage(usage: dict[str, Any]) -> dict[str, Any]:
 def _gemini_response(result: dict[str, Any], model: str) -> dict[str, Any]:
     _raise_for_error(result)
     parts: list[dict[str, Any]] = []
+    if result.get("reasoning"):
+        parts.append({"text": result["reasoning"], "thought": True})
     if result.get("text"):
         parts.append({"text": result["text"]})
     for tool in result.get("tools") or []:
-        parts.append(
-            {
-                "functionCall": {
-                    "name": tool.get("name") or "tool",
-                    "args": _safe_json_object(tool.get("arguments") or "{}"),
-                }
+        part: dict[str, Any] = {
+            "functionCall": {
+                "name": tool.get("name") or "tool",
+                "args": _safe_json_object(tool.get("arguments") or "{}"),
             }
-        )
+        }
+        signature = _thought_signature(tool.get("id"))
+        if signature:
+            part["thoughtSignature"] = signature
+        parts.append(part)
     if not parts:
         parts.append({"text": ""})
     return {
@@ -1343,9 +1525,28 @@ def _gemini_chunks(
                         }
                     ]
                 }
+        elif kind == "reasoning":
+            text = str(event.get("text") or "")
+            if text:
+                emitted_text = True
+                yield {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [{"text": text, "thought": True}],
+                                "role": "model",
+                            },
+                            "index": 0,
+                        }
+                    ]
+                }
         elif kind == "tool_call":
             index = int(event.get("index") or 0)
-            slot = tools.setdefault(index, {"name": None, "arguments": ""})
+            slot = tools.setdefault(
+                index, {"id": None, "name": None, "arguments": ""}
+            )
+            if event.get("id"):
+                slot["id"] = str(event["id"])
             if event.get("name"):
                 slot["name"] = str(event["name"])
             if event.get("arguments"):
@@ -1367,14 +1568,16 @@ def _gemini_chunks(
         tool = tools[index]
         if not tool.get("name"):
             continue
-        parts.append(
-            {
-                "functionCall": {
-                    "name": tool["name"],
-                    "args": _safe_json_object(tool.get("arguments") or "{}"),
-                }
+        part: dict[str, Any] = {
+            "functionCall": {
+                "name": tool["name"],
+                "args": _safe_json_object(tool.get("arguments") or "{}"),
             }
-        )
+        }
+        signature = _thought_signature(tool.get("id"))
+        if signature:
+            part["thoughtSignature"] = signature
+        parts.append(part)
     if not parts and not emitted_text:
         parts.append({"text": ""})
     candidate: dict[str, Any] = {
@@ -1586,6 +1789,7 @@ def register(
         tools: Any = None,
         tool_choice: Any = None,
         reasoning_effort: Any = None,
+        include_thoughts: Any = None,
     ) -> dict[str, Any]:
         effort = str(reasoning_effort or "").strip().lower()
         if effort not in {"low", "medium", "high"}:
@@ -1600,6 +1804,7 @@ def register(
             "tools": tools or None,
             "tool_choice": tool_choice,
             "reasoning_effort": effort or None,
+            "include_thoughts": bool(include_thoughts),
             "_kind": kind,
             "_api_key_id": int(key.get("_id") or key.get("id") or 0),
         }
@@ -1637,6 +1842,7 @@ def register(
                 "reasoning": bool(entry.get("reasoning")),
                 "available_locally": entry.get("available"),
             },
+            "capabilities": capability_map(entry),
         }
 
     def anthropic_model(entry: dict[str, Any]) -> dict[str, Any]:
@@ -1645,6 +1851,7 @@ def register(
             "id": entry["slug"],
             "display_name": entry.get("name") or entry["slug"],
             "created_at": "2025-01-01T00:00:00Z",
+            "capabilities": capability_map(entry),
         }
 
     def gemini_model(entry: dict[str, Any]) -> dict[str, Any]:
@@ -1663,6 +1870,7 @@ def register(
                 "countTokens",
             ],
             "version": entry.get("version_slug") or entry["slug"],
+            "capabilities": capability_map(entry),
         }
 
     @app.get("/v1/models", tags=["OpenAI", "Anthropic"])
@@ -1789,6 +1997,7 @@ def register(
             stop=body.get("stop_sequences"),
             tools=_anthropic_tools(body.get("tools")),
             tool_choice=_anthropic_tool_choice(body.get("tool_choice")),
+            reasoning_effort=_anthropic_reasoning_effort(body),
         )
         events = instrument(backend.stream(request_data), request_data["_api_key_id"])
         if body.get("stream"):
@@ -1838,6 +2047,7 @@ def register(
         config = body.get("generationConfig") or body.get("generation_config") or {}
         if not isinstance(config, dict):
             config = {}
+        reasoning_effort, include_thoughts = _gemini_thinking(body)
         quota_guard()
         request_data = build_request(
             body,
@@ -1852,6 +2062,8 @@ def register(
             stop=config.get("stopSequences") or config.get("stop_sequences"),
             tools=_gemini_tools(body.get("tools")),
             tool_choice=_gemini_tool_choice(body),
+            reasoning_effort=reasoning_effort,
+            include_thoughts=include_thoughts,
         )
         events = instrument(backend.stream(request_data), request_data["_api_key_id"])
 
@@ -1899,6 +2111,23 @@ def register(
                 ),
             },
             "keys": {"total": total_keys, "active": active_keys},
+            "capabilities": [
+                {
+                    "key": key,
+                    "name": label,
+                    "description": CAPABILITY_DESCRIPTIONS[key],
+                    "supported": any(
+                        capability_map(model).get(key) is True for model in models
+                    ),
+                    "models": sum(
+                        1
+                        for model in models
+                        if capability_map(model).get(key) is True
+                    ),
+                    "total": len(models),
+                }
+                for key, label in CAPABILITY_LABELS.items()
+            ],
             "protocols": {
                 "openai": {
                     "chat": "/v1/chat/completions",

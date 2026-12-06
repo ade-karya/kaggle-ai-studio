@@ -12,6 +12,7 @@ Fitur:
 - **Chat streaming multi-model** — pilih model, system prompt, max tokens, reasoning effort; setiap jawaban menampilkan token, latensi, dan biaya.
 - **Benchmark** — menjalankan task asli `kaggle-benchmarks` (`@kbench.task` + assertions) ke beberapa model sekaligus, lengkap dengan matriks pass/fail, biaya, dan durasi.
 - **Model catalog** — semua model dari katalog Kaggle, status ketersediaan di-probe otomatis, estimasi harga input/output per 1M token.
+- **Capabilities** — tiap model card menampilkan **Tools, Thinking, Vision, Embedding, Decision**; juga tersedia di `/api/models`, `/v1/models`, `/v1beta/models`, dan `/api/provider/info` (lihat [docs/API.md](docs/API.md)).
 - **Auto-refresh token** — token Model Proxy berumur ~2 jam; aplikasi membuat token baru lewat Kaggle API sebelum kedaluwarsa.
 
 ## Jalankan
@@ -56,6 +57,8 @@ instalasi global.
 4. Sebelum request, token dicek; jika tersisa < 15 menit, token diperbarui otomatis.
 
 ## Provider API — `https://llm.riau.ai/`
+
+**Dokumentasi lengkap (OpenAI, Anthropic, Gemini): [docs/API.md](docs/API.md)**
 
 Aplikasi ini juga berfungsi sebagai **provider LLM** yang bisa dipakai SDK
 OpenAI, Claude/Anthropic, dan Gemini. Satu katalog model, tiga protokol:
@@ -142,6 +145,78 @@ print(response.text)
 Streaming dan tool/function calling diterjemahkan untuk ketiga protokol. Untuk
 model yang berjalan lokal, streaming berasal langsung dari Model Proxy. Gunakan
 nama model persis dari `GET /v1/models` (atau tab **Models**).
+
+### OpenCode — provider native
+
+OpenCode bisa memakai gateway ini langsung sebagai provider, dengan protokol
+**native** untuk tiap keluarga model:
+
+| Keluarga | Paket OpenCode | Endpoint gateway |
+| --- | --- | --- |
+| Claude | `@opencode/ai/providers/anthropic` | `/v1/messages` |
+| Gemini / Gemma | `@opencode/ai/providers/google` | `/v1beta/models/{model}:…` |
+| GPT / gpt-oss | `@opencode/ai/providers/openai/chat` | `/v1/chat/completions` |
+| xAI / Kimi | `@opencode/ai/providers/openai-compatible` | `/v1/chat/completions` |
+
+Buat atau tulis ulang config OpenCode secara otomatis dari katalog yang sedang
+aktif:
+
+```bash
+# buat token baru khusus OpenCode lalu tulis ~/.config/opencode/opencode.json
+python3 manage.py opencode-config --create-key
+
+# atau pakai token yang sudah ada
+python3 manage.py opencode-config --api-key sk-rio-...
+
+# gateway publik
+python3 manage.py opencode-config --url https://llm.riau.ai --api-key sk-rio-...
+```
+
+Perintah ini mendaftarkan **semua model** katalog di provider `kaggle` dan
+menambahkan override paket native per model. Config dibaca otomatis oleh
+OpenCode, jadi tidak perlu restart. Pilih model lewat `/models` atau langsung:
+
+```bash
+opencode run -m kaggle/anthropic/claude-sonnet-5@default "Halo"
+opencode run -m kaggle/google/gemini-3.5-flash-lite "Halo"
+opencode run -m kaggle/openai/gpt-oss-120b "Halo"
+```
+
+Contoh bentuk config yang dihasilkan (disederhanakan):
+
+```jsonc title="~/.config/opencode/opencode.json"
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "kaggle": {
+      "name": "Kaggle AI Studio",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8000/v1",
+        "apiKey": "sk-rio-..."
+      },
+      "models": {
+        "anthropic/claude-sonnet-5@default": {
+          "package": "@opencode/ai/providers/anthropic",
+          "settings": { "baseURL": "http://127.0.0.1:8000/v1" }
+        },
+        "google/gemini-3.5-flash-lite": {
+          "package": "@opencode/ai/providers/google",
+          "settings": { "baseURL": "http://127.0.0.1:8000/v1beta" }
+        },
+        "openai/gpt-oss-120b": {
+          "package": "@opencode/ai/providers/openai/chat",
+          "settings": { "baseURL": "http://127.0.0.1:8000/v1" }
+        }
+      }
+    }
+  }
+}
+```
+
+Tool calling native Gemini memerlukan `thoughtSignature`. Gateway meneruskannya
+dari id tool-call Model Proxy (`…__mpthought__…`) ke part `functionCall` saat
+membalas klien, lalu mengemasnya kembali saat klien mengirim lanjutan.
 
 ### Semua model
 
@@ -263,13 +338,14 @@ sedangkan riwayat lokal (SQLite) dipakai untuk analisis per model.
 kaggle-ai-studio/
 ├── app.py                 # FastAPI: auth, quota, chat SSE, benchmark SSE, SQLite
 ├── provider.py            # Gateway OpenAI / Anthropic / Gemini + manajemen token
-├── manage.py              # CLI: create/list/rotate/revoke token API
+├── manage.py              # CLI: token API + config OpenCode native
 ├── kbench_tasks.py        # task @kbench.task + assertions
 ├── static/
 │   ├── index.html
 │   ├── styles.css
 │   ├── app.js
 │   └── favicon.svg
+├── docs/API.md            # dokumentasi lengkap 3 protokol API
 ├── deploy/Caddyfile       # contoh reverse proxy TLS untuk llm.riau.ai
 ├── vendor/kaggle_benchmarks/   # library resmi (Apache 2.0)
 ├── data/                  # SQLite + credentials + kaggle_access_token (0600)

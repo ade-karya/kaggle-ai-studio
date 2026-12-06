@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import html
 import io
 from collections import deque
 import json
@@ -40,7 +41,13 @@ import openai
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -53,6 +60,7 @@ APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 DATA_DIR = APP_DIR / "data"
 VENDOR_DIR = APP_DIR / "vendor"
+DOCS_PATH = APP_DIR / "docs" / "API.md"
 DB_PATH = DATA_DIR / "studio.db"
 CREDENTIALS_PATH = DATA_DIR / "credentials.json"
 KAGGLE_TOKEN_PATH = DATA_DIR / "kaggle_access_token"
@@ -606,6 +614,35 @@ creds = CredentialManager()
 # Model catalog + availability probes
 # ---------------------------------------------------------------------------
 
+# Capability labels exposed to the dashboard and protocol model catalogs.
+# Vision is derived from the official Kaggle catalog's input modalities;
+# Thinking from supports_reasoning_effort.  Tools are handled by the gateway
+# for every model.  Embedding/Decision are declared but have no endpoint.
+CAPABILITY_NAMES = ("tools", "thinking", "vision", "embedding", "decision")
+VISION_MODALITIES = {"MODALITY_IMAGE", "MODALITY_VIDEO"}
+
+
+def capabilities_for(
+    reasoning: bool, input_modalities: Any = None
+) -> dict[str, bool | None]:
+    """Build the per-model capability map used by the dashboard and gateway."""
+    modalities: set[str] = set()
+    if isinstance(input_modalities, (list, tuple, set)):
+        for item in input_modalities:
+            # Kaggle SDK returns Modality enums, not plain strings.
+            modalities.add(str(getattr(item, "name", None) or item))
+    vision: bool | None = None
+    if modalities:
+        vision = bool(modalities & VISION_MODALITIES)
+    return {
+        "tools": True,
+        "thinking": bool(reasoning),
+        "vision": vision,
+        "embedding": False,
+        "decision": False,
+    }
+
+
 FALLBACK_MODELS: list[dict[str, Any]] = [
     {"slug": "google/gemini-3.8-flash", "name": "Gemini 3.8 Flash", "provider": "Google", "reasoning": True},
     {"slug": "anthropic/claude-haiku-4-5@20251001", "name": "Claude Haiku 4.5", "provider": "Anthropic", "reasoning": True},
@@ -632,6 +669,9 @@ FALLBACK_MODELS: list[dict[str, Any]] = [
 for _model in FALLBACK_MODELS:
     _model.setdefault(
         "version_slug", _model["slug"].split("/")[-1].replace("@", "-")
+    )
+    _model.setdefault(
+        "capabilities", capabilities_for(_model.get("reasoning", False))
     )
 
 _catalog_lock = threading.Lock()
@@ -676,6 +716,10 @@ def fetch_catalog() -> list[dict[str, Any]]:
                             "name": getattr(item, "display_name", None) or slug,
                             "provider": getattr(org, "name", None) or slug.split("/")[0].title(),
                             "reasoning": bool(getattr(version, "supports_reasoning_effort", False)),
+                            "capabilities": capabilities_for(
+                                getattr(version, "supports_reasoning_effort", False),
+                                getattr(version, "input_modalities", None),
+                            ),
                         }
                     )
                 page_token = getattr(response, "next_page_token", None)
@@ -1104,6 +1148,102 @@ def favicon() -> FileResponse:
     return FileResponse(STATIC_DIR / "favicon.svg")
 
 
+DOCS_HTML = """<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#070b14" />
+    <title>Dokumentasi API — Kaggle AI Studio</title>
+    <style>
+      :root { color-scheme: dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: #070b14;
+        color: #e2e8f0;
+        font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+        line-height: 1.65;
+      }
+      header {
+        position: sticky; top: 0; z-index: 2;
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 16px; padding: 12px 22px;
+        background: rgba(7, 11, 20, 0.92);
+        border-bottom: 1px solid #1e293b;
+        backdrop-filter: blur(10px);
+      }
+      header strong { font-size: 13px; letter-spacing: .02em; }
+      header nav { display: flex; gap: 14px; font-size: 12px; }
+      a { color: #67e8f9; text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      main { max-width: 1000px; margin: 0 auto; padding: 30px 22px 90px; }
+      h1, h2, h3, h4 { line-height: 1.3; }
+      h1 { font-size: 30px; margin-top: 0; }
+      h2 { margin-top: 44px; padding-bottom: 8px; border-bottom: 1px solid #1e293b; }
+      h3 { margin-top: 30px; }
+      pre {
+        background: #0b1220; border: 1px solid #1e293b; border-radius: 10px;
+        padding: 14px 16px; overflow: auto; font-size: 12.5px;
+      }
+      code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      :not(pre) > code { background: #111c31; padding: 2px 5px; border-radius: 5px; font-size: .9em; }
+      table { border-collapse: collapse; width: 100%; display: block; overflow: auto; }
+      th, td { border: 1px solid #1e293b; padding: 8px 10px; text-align: left; vertical-align: top; }
+      th { background: #111c31; }
+      blockquote { margin: 14px 0; padding: 4px 14px; border-left: 3px solid #22d3ee; background: rgba(34,211,238,.06); }
+      hr { border: 0; border-top: 1px solid #1e293b; margin: 34px 0; }
+      ul, ol { padding-left: 22px; }
+      .docs-note { color: #94a3b8; font-size: 12px; margin-top: 36px; border-top: 1px solid #1e293b; padding-top: 16px; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>Kaggle AI Studio · API Docs</strong>
+      <nav>
+        <a href="/">← Dashboard</a>
+        <a href="/api/docs.md">Markdown</a>
+        <a href="/docs">Swagger</a>
+      </nav>
+    </header>
+    <main>
+      <!--DOCS_CONTENT-->
+      <p class="docs-note">Sumber: <code>docs/API.md</code> di repository.</p>
+    </main>
+  </body>
+</html>
+"""
+
+
+def _api_docs_source() -> str:
+    try:
+        return DOCS_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return "# Dokumentasi tidak ditemukan\n\nFile `docs/API.md` tidak tersedia di server ini.\n"
+
+
+@app.get("/guide", response_class=HTMLResponse, include_in_schema=False)
+@app.get("/docs/api", response_class=HTMLResponse, include_in_schema=False)
+def api_docs_guide() -> HTMLResponse:
+    """Render docs/API.md as a readable web page."""
+    source = _api_docs_source()
+    try:
+        import markdown  # optional; also pulled in by panel
+
+        body = markdown.markdown(
+            source, extensions=["tables", "fenced_code", "toc", "sane_lists"]
+        )
+    except ImportError:
+        body = "<pre>" + html.escape(source) + "</pre>"
+    return HTMLResponse(DOCS_HTML.replace("<!--DOCS_CONTENT-->", body))
+
+
+@app.get("/api/docs.md", response_class=PlainTextResponse, include_in_schema=False)
+def api_docs_raw() -> PlainTextResponse:
+    """Serve the raw Markdown source for download/copy."""
+    return PlainTextResponse(_api_docs_source(), media_type="text/markdown; charset=utf-8")
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "time": iso(utcnow()), "version": APP_VERSION}
@@ -1228,6 +1368,68 @@ def _chat_messages(payload: ChatRequest) -> list[dict[str, str]]:
     return messages
 
 
+_THINK_TAGS = ("think", "thinking")
+_THINK_OPEN_TAGS = tuple(f"<{name}>" for name in _THINK_TAGS)
+_THINK_CLOSE_TAGS = tuple(f"</{name}>" for name in _THINK_TAGS)
+
+
+class _ThinkTagSplitter:
+    """Separate `` thinking…</think>`` blocks from streamed model content.
+
+    Some models return their reasoning inline as think tags instead of a
+    dedicated ``reasoning_content`` field.  Partial tags are buffered so a tag
+    split across two chunks is still recognized.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = ""
+        self._inside = False
+
+    @staticmethod
+    def _partial_suffix(text: str, tags: tuple[str, ...]) -> int:
+        lowered = text.lower()
+        longest = min(len(lowered), max(len(tag) for tag in tags) - 1)
+        for size in range(longest, 0, -1):
+            suffix = lowered[-size:]
+            if any(tag.startswith(suffix) for tag in tags):
+                return size
+        return 0
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        self._buffer += text
+        output: list[tuple[str, str]] = []
+        while self._buffer:
+            tags = _THINK_CLOSE_TAGS if self._inside else _THINK_OPEN_TAGS
+            lowered = self._buffer.lower()
+            positions = [lowered.find(tag) for tag in tags]
+            positions = [pos for pos in positions if pos >= 0]
+            if positions:
+                pos = min(positions)
+                kind = "reasoning" if self._inside else "text"
+                if pos:
+                    output.append((kind, self._buffer[:pos]))
+                matched = next(tag for tag in tags if lowered.startswith(tag, pos))
+                self._buffer = self._buffer[pos + len(matched) :]
+                self._inside = not self._inside
+                continue
+            keep = self._partial_suffix(self._buffer, tags)
+            emit = self._buffer[: len(self._buffer) - keep]
+            if emit:
+                output.append(
+                    ("reasoning" if self._inside else "text", emit)
+                )
+            self._buffer = self._buffer[len(self._buffer) - keep :]
+            break
+        return output
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buffer:
+            return []
+        kind = "reasoning" if self._inside else "text"
+        text, self._buffer = self._buffer, ""
+        return [(kind, text)]
+
+
 def _completion_kwargs(payload: ChatRequest) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "model": payload.model,
@@ -1268,6 +1470,11 @@ def chat(payload: ChatRequest) -> StreamingResponse:
         usage = None
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        splitter = (
+            _ThinkTagSplitter()
+            if payload.reasoning_effort and payload.reasoning_effort != "none"
+            else None
+        )
         status = "ok"
         error_message: str | None = None
         try:
@@ -1309,8 +1516,29 @@ def chat(payload: ChatRequest) -> StreamingResponse:
                     yield sse("reasoning", {"text": reasoning})
                 text = getattr(delta, "content", None)
                 if text:
-                    content_parts.append(text)
-                    yield sse("delta", {"text": text})
+                    if splitter is None:
+                        content_parts.append(text)
+                        yield sse("delta", {"text": text})
+                    else:
+                        for kind, piece in splitter.feed(text):
+                            if not piece:
+                                continue
+                            if kind == "reasoning":
+                                reasoning_parts.append(piece)
+                                yield sse("reasoning", {"text": piece})
+                            else:
+                                content_parts.append(piece)
+                                yield sse("delta", {"text": piece})
+            if splitter is not None:
+                for kind, piece in splitter.flush():
+                    if not piece:
+                        continue
+                    if kind == "reasoning":
+                        reasoning_parts.append(piece)
+                        yield sse("reasoning", {"text": piece})
+                    else:
+                        content_parts.append(piece)
+                        yield sse("delta", {"text": piece})
 
             prompt_tokens, completion_tokens = usage_tokens(usage)
             cost = cost_from_usage(usage)
@@ -1761,6 +1989,47 @@ def _kaggle_chat_system(payload: "ChatRequest") -> str:
     return system
 
 
+def _kaggle_respond_code() -> str:
+    """Notebook helper that calls the LLM with bounded output tokens.
+
+    Kaggle reserves quota based on the requested max output tokens.  Without
+    an explicit limit the reservation uses the model maximum, which can exceed
+    the remaining quota and make the run fail with HTTP 403.
+    """
+    return '''def _respond(llm, system, tools, max_tokens, reasoning):
+    base = {}
+    if max_tokens:
+        key = (
+            "max_output_tokens"
+            if str(getattr(llm, "model", "") or "").startswith("google/")
+            else "max_tokens"
+        )
+        base[key] = int(max_tokens)
+    if reasoning and reasoning != "none":
+        base["reasoning"] = reasoning
+    attempts = []
+    if tools:
+        attempts.append(dict(base, tools=tools))
+    attempts.append(dict(base))
+    attempts.append({k: v for k, v in base.items() if k != "reasoning"})
+    attempts.append({})
+    last = None
+    for kwargs in attempts:
+        try:
+            return llm.respond(system=system or None, **kwargs)
+        except Exception as exc:
+            text = str(exc).lower()
+            if "quota" in text or "permission" in text or "403" in text:
+                raise
+            last = exc
+    if last is not None:
+        raise last
+    return llm.respond(system=system or None)
+
+
+'''
+
+
 def _kaggle_chat_source(payload: "ChatRequest") -> str:
     """Notebook source that answers one chat turn on Kaggle infrastructure."""
     system = _kaggle_chat_system(payload)
@@ -1777,17 +2046,13 @@ REASONING = {payload.reasoning_effort!r}
 
 {tool_source}
 
+{_kaggle_respond_code()}
+
 @kbench.task(name="kas-chat", description="One chat turn executed on Kaggle.")
 def kas_chat(llm):
     with kbench.chats.new("kas-chat"):
         actors.user.send(MESSAGES[-1]["content"])
-        call_kwargs = {{"tools": TOOLS}} if TOOLS else {{}}
-        try:
-            response = llm.respond(system=SYSTEM or None, **call_kwargs)
-        except Exception:
-            # Some models/backends reject function calling.  The JSON-only
-            # instruction in SYSTEM still lets us recover tool calls.
-            response = llm.respond(system=SYSTEM or None)
+        response = _respond(llm, SYSTEM, TOOLS, MAX_TOKENS, REASONING)
 
     calls = []
     for tc in (getattr(response, "tool_calls", None) or []):
@@ -1928,7 +2193,7 @@ def _download_kaggle_file(api, task_id: str, version_slug: str, run_id: int, nam
         return None
 
 
-KAGGLE_RELAY_TASK_ID = "kas-chat-relay"
+KAGGLE_RELAY_TASK_ID = "kas-chat-relay-v2"
 _kaggle_relay_lock = threading.Lock()
 _kaggle_relay_pending: dict[str, Any] | None = None
 
@@ -2019,6 +2284,8 @@ TOOL_DEFS = PAYLOAD.get("tools") or []
 
 {_kaggle_tool_code()}
 
+{_kaggle_respond_code()}
+
 @kbench.task(
     name={KAGGLE_RELAY_TASK_ID!r},
     description="One chat turn executed on Kaggle (reused relay session).",
@@ -2026,13 +2293,7 @@ TOOL_DEFS = PAYLOAD.get("tools") or []
 def kas_chat(llm):
     with kbench.chats.new({KAGGLE_RELAY_TASK_ID!r}):
         actors.user.send(MESSAGES[-1]["content"])
-        call_kwargs = {{"tools": TOOLS}} if TOOLS else {{}}
-        try:
-            response = llm.respond(system=SYSTEM or None, **call_kwargs)
-        except Exception:
-            # Some models/backends reject function calling.  The JSON-only
-            # instruction in SYSTEM still lets us recover tool calls.
-            response = llm.respond(system=SYSTEM or None)
+        response = _respond(llm, SYSTEM, TOOLS, MAX_TOKENS, REASONING)
 
     calls = []
     for tc in (getattr(response, "tool_calls", None) or []):
@@ -2312,15 +2573,16 @@ def kaggle_chat_turn(
     return _kaggle_chat_turn_legacy(entry, payload, status_cb)
 
 
-KAGGLE_WORKER_TASK_ID = "kas-chat-worker-v3"
+KAGGLE_WORKER_TASK_ID = "kas-chat-worker-v4"
 _kaggle_worker_lock = threading.Lock()
 _worker_states: dict[str, dict[str, Any]] = {}
 _job_states: dict[str, dict[str, Any]] = {}
 _job_queues: dict[str, deque[str]] = {}
+_worker_setup_locks: dict[str, threading.Lock] = {}
 _WORKER_LIFETIME = 14400
 _WORKER_IDLE_TIMEOUT = 7200
 _WORKER_START_TIMEOUT = 240
-_JOB_TIMEOUT = 90
+_JOB_TIMEOUT = 180
 
 
 class _WorkerSetupError(RuntimeError):
@@ -2443,6 +2705,8 @@ TOOL_DEFS = []
 
 {_kaggle_tool_code()}
 
+{_kaggle_respond_code()}
+
 @kbench.task(
     name={KAGGLE_WORKER_TASK_ID!r},
     description="Persistent chat worker that handles many turns in one run.",
@@ -2510,13 +2774,29 @@ def chat_worker(llm):
             system = str(data.get("system") or "")
             messages = data.get("messages") or []
             tools = _build_tools(data.get("tools") or [])
-            with kbench.chats.new(TASK_NAME):
-                actors.user.send(messages[-1]["content"])
-                call_kwargs = {{"tools": tools}} if tools else {{}}
-                try:
-                    response = llm.respond(system=system or None, **call_kwargs)
-                except Exception:
-                    response = llm.respond(system=system or None)
+            max_tokens = int(data.get("max_tokens") or 2048)
+            reasoning = data.get("reasoning_effort")
+            try:
+                with kbench.chats.new(TASK_NAME):
+                    actors.user.send(messages[-1]["content"])
+                    response = _respond(
+                        llm, system, tools, max_tokens, reasoning
+                    )
+            except Exception as exc:
+                # Report the failure instead of dying, so the gateway can
+                # return an error without starting another Kaggle run.
+                _request(
+                    "POST",
+                    "/api/kaggle-chat/result",
+                    params={{"token": TOKEN}},
+                    data={{
+                        "job_id": job["id"],
+                        "worker_id": worker_id,
+                        "model": model_slug,
+                        "error": str(exc),
+                    }},
+                )
+                continue
 
             calls = []
             for tc in (getattr(response, "tool_calls", None) or []):
@@ -2562,7 +2842,32 @@ chat_worker.run(kbench.llm)
 '''
 
 
+def _worker_setup_lock(model_slug: str) -> threading.Lock:
+    """One setup lock per model so concurrent turns share a single worker run."""
+    with _kaggle_worker_lock:
+        lock = _worker_setup_locks.get(model_slug)
+        if lock is None:
+            lock = threading.Lock()
+            _worker_setup_locks[model_slug] = lock
+        return lock
+
+
 def _ensure_kaggle_worker(
+    api,
+    model_slug: str,
+    version_slug: str,
+    status_cb: Any = None,
+) -> dict[str, Any]:
+    # OpenCode (and other clients) may send several turns at once, e.g. a chat
+    # request plus a title request.  Without this lock every concurrent turn
+    # schedules its own Kaggle run, so a single conversation ends up with two
+    # worker sessions.  Serialize setup per model and let the second caller
+    # reuse the worker created by the first.
+    with _worker_setup_lock(model_slug):
+        return _ensure_kaggle_worker_locked(api, model_slug, version_slug, status_cb)
+
+
+def _ensure_kaggle_worker_locked(
     api,
     model_slug: str,
     version_slug: str,
@@ -2620,6 +2925,18 @@ def _ensure_kaggle_worker(
         elif state_name and not state_name.endswith("_COMPLETED"):
             with api.build_kaggle_client() as kaggle:
                 _wait_for_task_creation(api, kaggle, KAGGLE_WORKER_TASK_ID)
+
+        if not needs_create:
+            # A previously started worker may have become ready while we were
+            # talking to the Kaggle API; reuse it instead of starting another.
+            with _kaggle_worker_lock:
+                current = _worker_states.get(model_slug)
+                if (
+                    current
+                    and current.get("ready")
+                    and time.time() - current.get("last_seen", 0) < 90
+                ):
+                    return current
 
         worker_id = uuid.uuid4().hex
         with _kaggle_worker_lock:
@@ -2774,8 +3091,12 @@ def kaggle_worker_result(
         job = _job_states.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
-        job["result"] = body.get("result") or {}
-        job["status"] = "done"
+        if body.get("error"):
+            job["error"] = str(body["error"])
+            job["status"] = "error"
+        else:
+            job["result"] = body.get("result") or {}
+            job["status"] = "done"
     return JSONResponse({"ok": True})
 
 
@@ -2791,8 +3112,12 @@ def kaggle_chat_next(
     if model and worker_id:
         with _kaggle_worker_lock:
             state = _worker_states.get(model)
-            if state and state.get("worker_id") != worker_id:
-                raise HTTPException(status_code=409, detail="Worker sudah usang.")
+            if not state or state.get("worker_id") != worker_id:
+                # Tell the orphaned run to exit instead of leaving it polling
+                # (and consuming a Kaggle session) until its lifetime expires.
+                return JSONResponse(
+                    {"stop": True}, headers={"Cache-Control": "no-store"}
+                )
             queue = _job_queues.get(model)
             while queue:
                 job_id = queue.popleft()
@@ -3330,6 +3655,8 @@ class _ProviderTracker:
         kind = event.get("type")
         if kind == "text":
             self.text_chars += len(str(event.get("text") or ""))
+        elif kind == "reasoning":
+            self.text_chars += len(str(event.get("text") or ""))
         elif kind == "usage":
             self.prompt_tokens = int(event.get("prompt_tokens") or 0)
             self.completion_tokens = int(event.get("completion_tokens") or 0)
@@ -3576,6 +3903,8 @@ class ProviderBridge:
                 kwargs["tool_choice"] = request_data["tool_choice"]
         if request_data.get("reasoning_effort"):
             kwargs["reasoning_effort"] = request_data["reasoning_effort"]
+        if request_data.get("include_thoughts"):
+            kwargs["extra_body"] = {"include_thoughts": True}
         return kwargs
 
     def _open_local_stream(self, request_data: dict[str, Any]):
@@ -3596,6 +3925,11 @@ class ProviderBridge:
                 changed = False
                 if "reasoning_effort" in kwargs and "reasoning" in text:
                     kwargs.pop("reasoning_effort", None)
+                    changed = True
+                elif "extra_body" in kwargs and (
+                    "include_thoughts" in text or "extra_body" in text
+                ):
+                    kwargs.pop("extra_body", None)
                     changed = True
                 elif "stream_options" in kwargs and (
                     "stream_options" in text or "include_usage" in text
@@ -3629,6 +3963,12 @@ class ProviderBridge:
     ) -> Iterable[dict[str, Any]]:
         stream = self._open_local_stream(request_data)
         finish_reason: str | None = None
+        splitter = (
+            _ThinkTagSplitter()
+            if request_data.get("reasoning_effort")
+            or request_data.get("include_thoughts")
+            else None
+        )
         for chunk in stream:
             usage = getattr(chunk, "usage", None)
             if usage is not None:
@@ -3649,7 +3989,12 @@ class ProviderBridge:
                         yield {"type": "reasoning", "text": reasoning}
                     text = getattr(delta, "content", None)
                     if text:
-                        yield {"type": "text", "text": text}
+                        if splitter is None:
+                            yield {"type": "text", "text": text}
+                        else:
+                            for kind, piece in splitter.feed(text):
+                                if piece:
+                                    yield {"type": kind, "text": piece}
                     for position, call in enumerate(
                         getattr(delta, "tool_calls", None) or []
                     ):
@@ -3673,6 +4018,10 @@ class ProviderBridge:
                 finish = getattr(choice, "finish_reason", None)
                 if finish:
                     finish_reason = finish
+        if splitter is not None:
+            for kind, piece in splitter.flush():
+                if piece:
+                    yield {"type": kind, "text": piece}
         yield {"type": "done", "finish_reason": finish_reason or "stop"}
 
     # -- Kaggle fallback (full model catalog) -----------------------------

@@ -7,6 +7,7 @@ python-dotenv>=1.0
 hishel[httpx]>=1.1.8,<2
 playwright>=1.50
 panel>=1.6
+markdown>=3.6
 docker>=7.1
 pydantic>=2.11
 protobuf>=5.29
